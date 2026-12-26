@@ -3,25 +3,30 @@
 
 namespace flow {
 
-FiberLatch::~FiberLatch() {
-  std::unique_lock<boost::fibers::mutex> lock(mutex_);
+void FiberLatch::Add(int32_t n) {
+  if (n <= 0) {
+    return;
+  }
+  std::lock_guard<boost::fibers::mutex> lock(mutex_);
+  count_ += n;
 }
 
-void FiberLatch::CountDown() {
-  int32_t current = count_.fetch_sub(1, std::memory_order_release);
-  if (current <= 1) {
-    std::unique_lock<boost::fibers::mutex> lock(mutex_);
+void FiberLatch::CountDown(int32_t n) {
+  if (n <= 0) {
+    return;
+  }
+  std::lock_guard<boost::fibers::mutex> lock(mutex_);
+  count_ -= n;
+  if (count_ <= 0) {
     condition_variable_.notify_all();
   }
 }
 
 void FiberLatch::Wait() {
-  if (count_.load(std::memory_order_acquire) > 0) {
-    std::unique_lock<boost::fibers::mutex> lock(mutex_);
-    condition_variable_.wait(lock, [&](){
-      return count_.load(std::memory_order_acquire) <= 0;
-    });
-  }
+  std::unique_lock<boost::fibers::mutex> lock(mutex_);
+  condition_variable_.wait(lock, [this]() {
+    return count_ <= 0;
+  });
 }
 
-}
+}  // namespace flow

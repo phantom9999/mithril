@@ -9,9 +9,9 @@ namespace flow {
 #define DEFINE_OP(Name) \
 class Name : public Operator { \
  public:                \
-  Name(const OpAttrPtr& attr) : Operator(attr), attr_(attr) { } \
-  bool Compute(const FlowContextPtr& data) override { \
-    BOOST_LOG_TRIVIAL(info) << "run " << #Name << " attr: " << attr_->ShortDebugString()  ; \
+  explicit Name(const OpAttrPtr& attr) : Operator(attr), attr_(attr) { } \
+  bool Compute(const FlowContextPtr& /*data*/) const override { \
+    BOOST_LOG_TRIVIAL(info) << "run " << #Name << " attr: " << attr_->ShortDebugString(); \
     boost::this_fiber::sleep_for(std::chrono::seconds(1));                  \
     return true; \
   }                     \

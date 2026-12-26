@@ -2,40 +2,6 @@ syntax = "proto3";
 
 package flow;
 
-message FlowDefine {
-  enum NodeName {
-    NODE_UNKNOWN = 0;
-    NODE_1 = 1;
-    NODE_2 = 2;
-    NODE_3 = 3;
-    NODE_4 = 4;
-    NODE_5 = 5;
-    NODE_6 = 6;
-    NODE_7 = 7;
-    NODE_8 = 8;
-    NODE_9 = 9;
-    NODE_10 = 10;
-    NODE_11 = 11;
-    NODE_12 = 12;
-    NODE_13 = 13;
-    NODE_14 = 14;
-    NODE_15 = 15;
-    NODE_16 = 16;
-    NODE_17 = 17;
-    NODE_18 = 18;
-  }
-  enum GraphName {
-    GRAPH_1 = 0;
-    GRAPH_2 = 1;
-  }
-  enum ContextName {
-    CONTEXT_1 = 0;
-    CONTEXT_2 = 1;
-    REQUEST = 2;
-    RESPONSE = 3;
-  }
-}
-
 message AttrValue {
   enum DataType {
     DT_UNKNOWN = 0;
@@ -73,18 +39,19 @@ message OpAttr {
 }
 
 message NodeDef {
-  FlowDefine.NodeName name = 1;
+  string name = 1;
   string op_name = 2;
   OpAttr op_attr = 3;
+  bool optional = 4;
 }
 
 message Edge {
-  FlowDefine.NodeName from = 1;
-  FlowDefine.NodeName to = 2;
+  string from = 1;
+  string to = 2;
 }
 
 message GraphDef {
-  FlowDefine.GraphName name = 1;
+  string name = 1;
   repeated NodeDef nodes = 2;
   repeated Edge edges = 3;
 }

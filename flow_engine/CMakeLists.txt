@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.22)
 project(flow_engine)
 
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
 add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wconversion)
 
 find_package(Boost COMPONENTS fiber log REQUIRED)
@@ -24,8 +27,17 @@ protobuf_generate(TARGET pb_schema LANGUAGE grpc
         PLUGIN "protoc-gen-grpc=${grpc_cpp_plugin_location}")
 include_directories(${CMAKE_CURRENT_BINARY_DIR})
 
+set(FLOW_SRC
+        src/framework/fiber_grpc.cpp
+        src/framework/fiber_latch.cpp
+        src/framework/fiber_pool.cc
+        src/framework/fiber_task.cc
+        src/framework/flow_context.cpp
+        src/framework/flow_executor.cpp
+        src/framework/flow_graph.cpp
+        src/framework/flow_op.cpp
+)
 
-aux_source_directory(src/framework FLOW_SRC)
 add_executable(flow_engine src/other_ops.cpp src/server.cpp ${FLOW_SRC})
 target_link_libraries(
         flow_engine

@@ -1,0 +1,76 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
+
+FLOW_COPTS = [
+    "-Wall",
+    "-Wextra",
+    "-Wpedantic",
+    "-Wshadow",
+    "-Wconversion",
+]
+
+cc_library(
+    name = "framework",
+    srcs = [
+        "framework/fiber_grpc.cpp",
+        "framework/fiber_latch.cpp",
+        "framework/fiber_pool.cc",
+        "framework/fiber_task.cc",
+        "framework/flow_context.cpp",
+        "framework/flow_executor.cpp",
+        "framework/flow_graph.cpp",
+        "framework/flow_op.cpp",
+    ],
+    hdrs = [
+        "framework/fiber_grpc.h",
+        "framework/fiber_latch.h",
+        "framework/fiber_pool.h",
+        "framework/fiber_task.h",
+        "framework/flow_context.h",
+        "framework/flow_executor.h",
+        "framework/flow_graph.h",
+        "framework/flow_op.h",
+    ],
+    copts = FLOW_COPTS,
+    includes = ["."],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//protos:graph_cc_proto",
+        "//protos:rpc_config_cc_proto",
+        "@boost//:core",
+        "@boost//:fiber",
+        "@boost//:log",
+        "@grpc//:grpc++",
+        "@protobuf//:protobuf",
+    ],
+)
+
+cc_library(
+    name = "other_ops",
+    srcs = ["other_ops.cpp"],
+    copts = FLOW_COPTS,
+    visibility = ["//visibility:public"],
+    deps = [
+        ":framework",
+        "//protos:graph_cc_proto",
+        "@boost//:fiber",
+        "@boost//:log",
+    ],
+    # Required so OP_REGISTER static initializers are not stripped by the linker.
+    alwayslink = True,
+)
+
+cc_binary(
+    name = "flow_engine",
+    srcs = ["server.cpp"],
+    copts = FLOW_COPTS,
+    data = ["//config:graph_config"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":framework",
+        ":other_ops",
+        "//protos:service_cc_grpc",
+        "//protos:service_cc_proto",
+        "@boost//:log",
+        "@grpc//:grpc++",
+    ],
+)

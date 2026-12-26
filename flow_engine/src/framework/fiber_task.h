@@ -1,13 +1,14 @@
 #pragma once
 
 #include <atomic>
-
+#include <cstddef>
+#include <utility>
 #include <boost/noncopyable.hpp>
 
 namespace flow {
 
 /**
- * 通过上传行+模板隐藏差异
+ * Type-erased task interface executed inside a fiber.
  */
 class IFiberTask : public boost::noncopyable {
  public:
@@ -20,24 +21,31 @@ class IFiberTask : public boost::noncopyable {
   inline static std::atomic_size_t fibers_size{0};
 };
 
-template<typename Func>
+template <typename Func>
 class FiberTask : public IFiberTask {
  public:
-  explicit FiberTask(Func &&func) : func_{std::move(func)} {}
+  explicit FiberTask(Func&& func) : func_{std::move(func)} {}
 
   ~FiberTask() override = default;
 
   /**
-   * Run the task.
+   * Run the task with an exception-safe active fiber counter.
    */
   void execute() override {
-    ++fibers_size;
+    struct ScopeCounter {
+      ScopeCounter() noexcept {
+        fibers_size.fetch_add(1, std::memory_order_relaxed);
+      }
+      ~ScopeCounter() noexcept {
+        fibers_size.fetch_sub(1, std::memory_order_relaxed);
+      }
+    };
+    ScopeCounter counter;
     func_();
-    --fibers_size;
   }
 
  private:
   Func func_;
 };
 
-}
+}  // namespace flow

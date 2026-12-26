@@ -1,0 +1,17 @@
+alias(
+    name = "framework",
+    actual = "//src:framework",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "flow_engine",
+    actual = "//src:flow_engine",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "test_graph",
+    actual = "//test:test_graph",
+    visibility = ["//visibility:public"],
+)

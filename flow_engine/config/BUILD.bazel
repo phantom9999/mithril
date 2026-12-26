@@ -1,0 +1,5 @@
+filegroup(
+    name = "graph_config",
+    srcs = ["graph.txt"],
+    visibility = ["//visibility:public"],
+)

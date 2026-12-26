@@ -1,0 +1,47 @@
+load("@grpc//bazel:cc_grpc_library.bzl", "cc_grpc_library")
+load("@protobuf//bazel:cc_proto_library.bzl", "cc_proto_library")
+load("@protobuf//bazel:proto_library.bzl", "proto_library")
+
+proto_library(
+    name = "graph_proto",
+    srcs = ["graph.proto"],
+    visibility = ["//visibility:public"],
+)
+
+cc_proto_library(
+    name = "graph_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":graph_proto"],
+)
+
+proto_library(
+    name = "rpc_config_proto",
+    srcs = ["rpc_config.proto"],
+    visibility = ["//visibility:public"],
+)
+
+cc_proto_library(
+    name = "rpc_config_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":rpc_config_proto"],
+)
+
+proto_library(
+    name = "service_proto",
+    srcs = ["service.proto"],
+    visibility = ["//visibility:public"],
+)
+
+cc_proto_library(
+    name = "service_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":service_proto"],
+)
+
+cc_grpc_library(
+    name = "service_cc_grpc",
+    srcs = [":service_proto"],
+    grpc_only = True,
+    visibility = ["//visibility:public"],
+    deps = [":service_cc_proto"],
+)

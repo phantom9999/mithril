@@ -1,59 +1,72 @@
 #pragma once
 
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
-#include <vector>
+#include <unordered_map>
+#include <boost/fiber/future.hpp>
 #include <boost/noncopyable.hpp>
 
 namespace flow {
-class Graph;
+
+struct Graph;
 class FlowContext;
+class FiberLatch;
 class FiberPool;
-class OpNode;
+class SharedStackPool;
 class ExecutorDef;
 class GraphDef;
 
-// 执行
+// Per-request execution session. Callers using RunAsync() must keep the
+// GraphSession alive until the returned future becomes ready.
 class GraphSession : boost::noncopyable {
  public:
-  explicit GraphSession(const std::shared_ptr<Graph>& graph, const std::shared_ptr<FiberPool>& fiber_pool);
+  explicit GraphSession(std::shared_ptr<const Graph> graph,
+                        std::shared_ptr<FiberPool> fiber_pool,
+                        std::size_t context_size = 0);
 
-  void Run();
+  bool Run();
 
-  std::shared_ptr<FlowContext> GetContext();
+  std::optional<boost::fibers::future<bool>> RunAsync();
+
+  std::shared_ptr<FlowContext> GetContext() const noexcept;
 
  private:
-  void Work();
+  bool Work();
 
-  static void CallBack(OpNode *op_node);
+  void RunChain(std::size_t current_idx,
+                std::atomic<int32_t>* remain_deps,
+                FiberLatch* latch,
+                std::atomic<bool>* failed,
+                const std::shared_ptr<SharedStackPool>& stack_pool);
 
  private:
-  std::shared_ptr<Graph> graph_;
-  bool run_{false};
+  std::shared_ptr<const Graph> graph_;
+  std::atomic<bool> run_{false};
   std::shared_ptr<FlowContext> flow_context_;
   std::shared_ptr<FiberPool> fiber_pool_;
 };
 
-
-// 构建执行图
+// Compiles static graphs and dispatches sessions onto a shared FiberPool.
 class GraphExecutor : public boost::noncopyable {
  public:
   ~GraphExecutor();
+
   bool Init(const std::string& filename);
 
   bool Init(const ExecutorDef& executor_def);
 
-  std::unique_ptr<GraphSession> BuildGraphSession(uint32_t graph_name);
+  std::unique_ptr<GraphSession> BuildGraphSession(const std::string& graph_name,
+                                                  std::size_t context_size = 0) const;
 
-  std::shared_ptr<Graph> BuildGraph(const GraphDef& graph_def);
+  std::shared_ptr<const Graph> BuildGraph(const GraphDef& graph_def) const;
 
  private:
-  std::vector<std::shared_ptr<Graph>> graphs_;
-  std::shared_ptr<flow::FiberPool> fiber_pool_;
+  std::unordered_map<std::string, std::shared_ptr<const Graph>> graphs_;
+  std::shared_ptr<FiberPool> fiber_pool_;
 };
 
-
-}
-
-
-
+}  // namespace flow
