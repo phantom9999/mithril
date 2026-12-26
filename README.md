@@ -23,8 +23,6 @@
     - redis_forward_index(todo)
         - 基于redis实现的正排系统
 - 工具类代码
-    - taskflow_on_fiber
-        - 基于boost.fiber实现的类taskflow的图引擎
     - pb_base_conf
         - 基于protobuf text格式实现的配置系统
     - jeprof_in_use
