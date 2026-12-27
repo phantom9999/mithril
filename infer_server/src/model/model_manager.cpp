@@ -134,7 +134,8 @@ bool SameDeploymentTarget(const ModelConfig& a, const ModelConfig& b) {
       a.skip_success_file_check() != b.skip_success_file_check() ||
       a.enable_cuda_graph() != b.enable_cuda_graph() ||
       a.cuda_graph_warmup_iters() != b.cuda_graph_warmup_iters() ||
-      a.cuda_stream_pool_size() != b.cuda_stream_pool_size()) {
+      a.cuda_stream_pool_size() != b.cuda_stream_pool_size() ||
+      a.aoti_use_stream_affinity() != b.aoti_use_stream_affinity()) {
     return false;
   }
   return google::protobuf::util::MessageDifferencer::Equals(a.policy(), b.policy()) &&
@@ -189,6 +190,7 @@ std::shared_ptr<ModelLoadPolicy> ModelManager::BuildModelPolicy(const ModelConfi
       config.cuda_stream_pool_size() > 0 ? config.cuda_stream_pool_size() : 4;
   runtime_opts.aoti_num_runners = config.aoti_num_runners() > 0 ? config.aoti_num_runners() : 1;
   runtime_opts.aoti_run_single_threaded = config.aoti_run_single_threaded();
+  runtime_opts.aoti_use_stream_affinity = config.aoti_use_stream_affinity();
   runtime_opts.aoti_model_name = config.aoti_model_name().empty() ? "model" : config.aoti_model_name();
   runtime_opts.optimize_for_inference = !config.disable_optimize_for_inference();
   runtime_opts.require_warmup = config.require_warmup();

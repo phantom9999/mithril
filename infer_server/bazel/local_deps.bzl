@@ -37,8 +37,12 @@ cc_library(
 
     defines = []
     aoti_hdr = inc_dir.get_child("torch/csrc/inductor/aoti_package/model_package_loader.h")
+    aoti_public_hdr = inc_dir.get_child("torch/inductor/aoti_model_package_loader.h")
     if aoti_hdr.exists:
         defines.append("ENABLE_AOTI")
+    elif aoti_public_hdr.exists:
+        defines.append("ENABLE_AOTI")
+        defines.append("AOTI_USE_PUBLIC_HEADER")
 
     kineto_hdr = inc_dir.get_child("torch/csrc/autograd/profiler_kineto.h")
     if kineto_hdr.exists:

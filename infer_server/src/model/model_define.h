@@ -61,6 +61,7 @@ struct TorchRuntimeOptions {
   bool enable_cuda_graph{false};
   uint32_t cuda_graph_warmup_iters{3};
   uint32_t cuda_stream_pool_size{4};
+  bool aoti_use_stream_affinity{false};
 };
 
 }

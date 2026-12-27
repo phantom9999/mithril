@@ -5,6 +5,7 @@
 
 #include <absl/strings/str_format.h>
 #include <glog/logging.h>
+#include <torch/version.h>
 
 #include "model/model_manager.h"
 #include "model/servable_model.h"
@@ -64,6 +65,8 @@ grpc::ServerUnaryReactor* KServeImpl::ServerMetadata(::grpc::CallbackServerConte
   auto* reactor = context->DefaultReactor();
   response->set_name("torch-infer-server");
   response->set_version(absl::StrFormat("%s:%s", branch_name.c_str(), commit_hash.c_str()));
+  response->add_extensions(
+      absl::StrFormat("pytorch_%d.%d.%d", TORCH_VERSION_MAJOR, TORCH_VERSION_MINOR, TORCH_VERSION_PATCH));
   response->add_extensions("torchscript");
 #ifdef ENABLE_AOTI
   response->add_extensions("aoti");

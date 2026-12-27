@@ -8,13 +8,19 @@
 #include <boost/filesystem.hpp>
 #include <glog/logging.h>
 #include <torch/torch.h>
+#include <torch/version.h>
 
 #ifdef ENABLE_AOTI
+#ifdef AOTI_USE_PUBLIC_HEADER
+#include <torch/inductor/aoti_model_package_loader.h>
+#else
 #include <torch/csrc/inductor/aoti_package/model_package_loader.h>
+#endif
 #endif
 
 #ifdef ENABLE_CUDA
 #include <ATen/cuda/CUDAStream.h>
+#include <c10/cuda/CUDAGuard.h>
 #endif
 
 #include "kserve_predict_v2.pb.h"
@@ -109,21 +115,66 @@ bool AotiServable::Init(const std::string& path) {
   auto model_file = model_dir / AOTI_MODEL_FILE;
   const std::string model_name = options_.aoti_model_name.empty() ? "model" : options_.aoti_model_name;
   const size_t num_runners = std::max<size_t>(1, options_.aoti_num_runners);
+  bool use_stream_affinity = options_.aoti_use_stream_affinity;
+  if (use_stream_affinity && options_.aoti_run_single_threaded) {
+    LOG(WARNING) << "aoti_use_stream_affinity cannot be combined with aoti_run_single_threaded for "
+                 << path << "; disabling stream affinity";
+    use_stream_affinity = false;
+  }
 
   c10::InferenceMode inference_mode(true);
   try {
+#if TORCH_VERSION_MAJOR > 2 || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 9)
+    module->loader = std::make_unique<torch::inductor::AOTIModelPackageLoader>(
+        model_file.string(),
+        model_name,
+        options_.aoti_run_single_threaded,
+        num_runners,
+        device_index,
+        use_stream_affinity);
+#else
+    if (use_stream_affinity) {
+      LOG(WARNING) << "aoti_use_stream_affinity requires PyTorch >= 2.9; ignoring for " << path;
+    }
     module->loader = std::make_unique<torch::inductor::AOTIModelPackageLoader>(
         model_file.string(),
         model_name,
         options_.aoti_run_single_threaded,
         num_runners,
         device_index);
+#endif
   } catch (const c10::Error& e) {
     LOG(WARNING) << "load AOTI package " << model_file.string() << " error: " << e.msg();
     return false;
   } catch (const std::exception& e) {
     LOG(WARNING) << "load AOTI package " << model_file.string() << " exception: " << e.what();
     return false;
+  }
+
+  // Inspect embedded package metadata (e.g. AOTI_DEVICE_KEY) for device compatibility.
+  try {
+    const auto metadata = module->loader->get_metadata();
+    auto dev_it = metadata.find("AOTI_DEVICE_KEY");
+    if (dev_it != metadata.end()) {
+      const bool pkg_is_cuda = (dev_it->second.find("cuda") != std::string::npos);
+      if (pkg_is_cuda && !module->device.is_cuda()) {
+        LOG(ERROR) << "AOTI package " << model_file.string()
+                   << " was compiled for CUDA (" << dev_it->second << ") but server is running on CPU";
+        return false;
+      }
+      if (!pkg_is_cuda && module->device.is_cuda()) {
+        LOG(WARNING) << "AOTI package " << model_file.string()
+                     << " metadata reports device=" << dev_it->second
+                     << " while model config requested " << module->device.str();
+        module->device = torch::Device(torch::kCPU);
+        module->stream_pool.reset();
+        module->graph_cache.reset();
+      }
+      LOG(INFO) << "AOTI package metadata device_key=" << dev_it->second
+                << " (" << model_file.string() << ")";
+    }
+  } catch (const std::exception& e) {
+    LOG(WARNING) << "failed to read AOTI metadata for " << model_file.string() << ": " << e.what();
   }
 
   aoti_module_ = module;
@@ -137,6 +188,7 @@ bool AotiServable::Init(const std::string& path) {
             << "; device:" << aoti_module_->device.str()
             << "; runners:" << num_runners
             << "; single_threaded:" << options_.aoti_run_single_threaded
+            << "; stream_affinity:" << use_stream_affinity
             << "; label:" << aoti_module_->label
             << "; spec:" << aoti_module_->spec.ShortDebugString()
             << "; cost:" << stop_watch.Elapsed() << "us";
@@ -242,20 +294,22 @@ PredictStatus AotiServable::PredictBatch(const std::vector<PredictContextPtr>& c
           auto lease = module->stream_pool->Acquire();
           if (lease.Valid()) {
             c10::cuda::CUDAStreamGuard guard(lease.CudaStream());
-            output_tensors = module->loader->run(input_tensors, lease.RawStream());
+            output_tensors = module->loader->boxed_run(std::move(input_tensors), lease.RawStream());
           } else {
             auto stream = c10::cuda::getCurrentCUDAStream(module->device.index());
-            output_tensors = module->loader->run(input_tensors, reinterpret_cast<void*>(stream.stream()));
+            output_tensors = module->loader->boxed_run(
+                std::move(input_tensors), reinterpret_cast<void*>(stream.stream()));
           }
         } else {
           auto stream = c10::cuda::getCurrentCUDAStream(module->device.index());
-          output_tensors = module->loader->run(input_tensors, reinterpret_cast<void*>(stream.stream()));
+          output_tensors = module->loader->boxed_run(
+              std::move(input_tensors), reinterpret_cast<void*>(stream.stream()));
         }
       } else {
-        output_tensors = module->loader->run(input_tensors);
+        output_tensors = module->loader->boxed_run(std::move(input_tensors), nullptr);
       }
 #else
-      output_tensors = module->loader->run(input_tensors);
+      output_tensors = module->loader->boxed_run(std::move(input_tensors), nullptr);
 #endif
     } catch (const c10::Error& e) {
       LOG(WARNING) << "AOTI predict error: " << e.msg();

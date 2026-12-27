@@ -64,6 +64,7 @@ CudaStreamPool::CudaStreamPool(c10::DeviceIndex device_index, uint32_t pool_size
     : device_index_(device_index) {
 #ifdef ENABLE_CUDA
   if (device_index_ >= 0 && torch::cuda::is_available()) {
+    c10::cuda::CUDAGuard device_guard(device_index_);
     const size_t count = pool_size > 0 ? pool_size : 4;
     streams_.reserve(count);
     free_indices_.reserve(count);
@@ -185,6 +186,7 @@ bool CudaGraphCache::TryExecute(const std::vector<torch::Tensor>& inputs,
   if (entry != nullptr) {
     ScopedTraceSpan span("cuda_graph.Replay", "gpu");
     std::lock_guard<std::mutex> lock(entry->mu);
+    c10::cuda::CUDAGuard device_guard(device_index_);
     c10::cuda::CUDAStreamGuard guard(entry->capture_stream);
     try {
       for (size_t i = 0; i < inputs.size(); ++i) {
@@ -205,6 +207,7 @@ bool CudaGraphCache::TryExecute(const std::vector<torch::Tensor>& inputs,
   }
 
   // Capture path for new input signature.
+  c10::cuda::CUDAGuard outer_device_guard(device_index_);
   auto new_entry = std::make_shared<GraphEntry>();
   new_entry->capture_stream = c10::cuda::getStreamFromPool(/*isHighPriority=*/false, device_index_);
   {

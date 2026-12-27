@@ -1,7 +1,8 @@
 cmake_minimum_required(VERSION 3.18)
 project(infer_server LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 17)
+set(INFER_CXX_STANDARD 17 CACHE STRING "C++ standard (17 or 20)")
+set(CMAKE_CXX_STANDARD ${INFER_CXX_STANDARD})
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -26,6 +27,9 @@ if(DEFINED Torch_ROOT)
 endif()
 
 find_package(Torch REQUIRED)
+if(TORCH_CXX_FLAGS)
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${TORCH_CXX_FLAGS}")
+endif()
 find_package(Threads REQUIRED)
 find_package(Boost COMPONENTS filesystem unit_test_framework REQUIRED)
 find_package(Protobuf REQUIRED)
@@ -36,12 +40,22 @@ find_package(absl REQUIRED)
 find_package(prometheus-cpp REQUIRED)
 
 # Detect PyTorch AOTInductor package loader header (LibTorch >= 2.6).
+set(AOTI_USE_PUBLIC_HEADER OFF)
 find_path(AOTI_PACKAGE_HEADER_DIR
   NAMES torch/csrc/inductor/aoti_package/model_package_loader.h
   HINTS ${TORCH_INCLUDE_DIRS}
 )
+if(NOT AOTI_PACKAGE_HEADER_DIR)
+  find_path(AOTI_PACKAGE_HEADER_DIR
+    NAMES torch/inductor/aoti_model_package_loader.h
+    HINTS ${TORCH_INCLUDE_DIRS}
+  )
+  if(AOTI_PACKAGE_HEADER_DIR)
+    set(AOTI_USE_PUBLIC_HEADER ON)
+  endif()
+endif()
 if(AOTI_PACKAGE_HEADER_DIR)
-  message(STATUS "AOTInductor (AOTI) package loader detected: ${AOTI_PACKAGE_HEADER_DIR}")
+  message(STATUS "AOTInductor (AOTI) package loader detected: ${AOTI_PACKAGE_HEADER_DIR} (public_header=${AOTI_USE_PUBLIC_HEADER})")
   option(ENABLE_AOTI "Enable PyTorch AOTInductor (.pt2) backend" ON)
 else()
   message(STATUS "AOTInductor header not found; building without AOTI backend")
@@ -223,6 +237,9 @@ target_link_libraries(service PUBLIC
 
 if(ENABLE_AOTI)
   target_compile_definitions(service PUBLIC ENABLE_AOTI)
+  if(AOTI_USE_PUBLIC_HEADER)
+    target_compile_definitions(service PUBLIC AOTI_USE_PUBLIC_HEADER)
+  endif()
 endif()
 if(ENABLE_KINETO)
   target_compile_definitions(service PUBLIC ENABLE_KINETO)

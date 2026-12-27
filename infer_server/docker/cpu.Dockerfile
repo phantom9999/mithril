@@ -48,9 +48,10 @@ RUN git clone --depth 1 --branch v1.2.4 https://github.com/jupp0r/prometheus-cpp
     ldconfig && \
     cd /tmp && rm -rf prometheus-cpp
 
-# Install LibTorch 2.6.0 CPU (cxx11 ABI) with TorchScript & AOTInductor (.pt2) support
+# Install LibTorch 2.16.0 CPU (C++11 ABI by default since PyTorch 2.7+) with TorchScript & AOTInductor (.pt2) support
+ARG PYTORCH_VERSION=2.16.0
 WORKDIR /opt
-RUN curl -fsSL https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-2.6.0%2Bcpu.zip -o libtorch.zip && \
+RUN curl -fsSL "https://download.pytorch.org/libtorch/cpu/libtorch-shared-with-deps-${PYTORCH_VERSION}%2Bcpu.zip" -o libtorch.zip && \
     unzip -q libtorch.zip && \
     rm -f libtorch.zip
 

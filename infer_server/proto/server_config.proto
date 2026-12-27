@@ -70,6 +70,7 @@ message ModelConfig {
   bool enable_cuda_graph = 16;
   uint32 cuda_graph_warmup_iters = 17;
   uint32 cuda_stream_pool_size = 18;
+  bool aoti_use_stream_affinity = 19;
 }
 
 message ModelConfigList {

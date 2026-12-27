@@ -15,6 +15,7 @@
 #include <prometheus/registry.h>
 #include <torch/script.h>
 #include <torch/torch.h>
+#include <torch/version.h>
 
 #include "model/model_define.h"
 #include "model/model_manager.h"
@@ -64,6 +65,8 @@ bool TorchServer::Init() {
     return false;
   }
 
+  LOG(INFO) << "PyTorch/LibTorch version: "
+            << TORCH_VERSION_MAJOR << "." << TORCH_VERSION_MINOR << "." << TORCH_VERSION_PATCH;
   ProfileManager::Global().SetDefaultOutputDir(FLAGS_profile_dir);
 
   // Resolve ServerMode (CLI flag overrides config).

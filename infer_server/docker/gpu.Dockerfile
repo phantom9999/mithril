@@ -1,4 +1,5 @@
-FROM nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04
+ARG CUDA_IMAGE_TAG=13.0.3-cudnn-devel-ubuntu24.04
+FROM nvidia/cuda:${CUDA_IMAGE_TAG}
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -48,9 +49,11 @@ RUN git clone --depth 1 --branch v1.2.4 https://github.com/jupp0r/prometheus-cpp
     ldconfig && \
     cd /tmp && rm -rf prometheus-cpp
 
-# Install LibTorch 2.6.0 CUDA 12.6 (cxx11 ABI) with TorchScript & AOTInductor (.pt2) support
+# Install LibTorch 2.16.0 CUDA 13.0 (C++11 ABI by default since PyTorch 2.7+) with TorchScript & AOTInductor (.pt2) support
+ARG PYTORCH_VERSION=2.16.0
+ARG PYTORCH_CUDA_TAG=cu130
 WORKDIR /opt
-RUN curl -fsSL https://download.pytorch.org/libtorch/cu126/libtorch-cxx11-abi-shared-with-deps-2.6.0%2Bcu126.zip -o libtorch.zip && \
+RUN curl -fsSL "https://download.pytorch.org/libtorch/${PYTORCH_CUDA_TAG}/libtorch-shared-with-deps-${PYTORCH_VERSION}%2B${PYTORCH_CUDA_TAG}.zip" -o libtorch.zip && \
     unzip -q libtorch.zip && \
     rm -f libtorch.zip
 

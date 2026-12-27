@@ -55,6 +55,7 @@ model_manager_config {
     enable_cuda_graph: true
     cuda_graph_warmup_iters: 3
     cuda_stream_pool_size: 4
+    aoti_use_stream_affinity: false
     policy {
       latest {
         num_versions: 1

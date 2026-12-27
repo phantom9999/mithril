@@ -43,13 +43,13 @@ gRPC Client (KServe Predict V2 / ProfileService)
 
 - **双 PyTorch 推理后端**
   - **TorchScript (`TORCH_BACKEND_TORCHSCRIPT`, `model.pt`)**：自动识别 `Dict[str, Tensor]` 与位置参数 `Tensor` 输入格式（也可在 `feature.txt` 中显式指定 `input_format`）；支持 `Dict` / `Tensor` / `Tuple` / `TensorList` 输出；加载期执行 `eval()` 与 `torch::jit::optimize_for_inference()`（可通过 `disable_optimize_for_inference` 关闭）。
-  - **AOTInductor (`TORCH_BACKEND_AOTI`, `model.pt2`)**：基于 `torch::inductor::AOTIModelPackageLoader`（需 LibTorch >= 2.6，CMake 自动探测 `ENABLE_AOTI`），支持 `aoti_num_runners` 多 runner 并发、`aoti_run_single_threaded`、`aoti_model_name`，CUDA 环境下自动传递池化 `cudaStream_t`。
+  - **AOTInductor (`TORCH_BACKEND_AOTI`, `model.pt2`)**：基于 `torch::inductor::AOTIModelPackageLoader`（默认目标 **LibTorch 2.16.0**，向下兼容 LibTorch 2.6+，CMake/Bazel 自动探测新旧两种 AOTI 头文件并定义 `ENABLE_AOTI` / `AOTI_USE_PUBLIC_HEADER`）；支持 `aoti_num_runners`、`aoti_run_single_threaded`、`aoti_use_stream_affinity`（PyTorch >= 2.9，自动与 `run_single_threaded` 互斥校验）、`aoti_model_name`，加载期读取 `get_metadata()` 校验 `AOTI_DEVICE_KEY` 与运行设备一致性，eager 路径使用零拷贝移动语义的 `boxed_run(std::move(inputs), stream_handle)`。
   - **自动探测 (`TORCH_BACKEND_AUTO`)**：优先加载 `model.pt2`，否则回退到 `model.pt`。
   - **数据类型支持**：`DT_BOOL`、`DT_INT32`、`DT_UINT32`、`DT_INT64`、`DT_UINT64`、`DT_FLOAT`、`DT_DOUBLE`，以及通过 `raw_input_contents` / `raw_output_contents` 传输的 `DT_FP16` / `DT_BF16`。
 - **CPU / GPU 双模式与双镜像/双脚本编译**
   - 支持 `--device_mode=auto|cpu|gpu` 与 `torch_runtime_config.server_mode`（`SERVER_MODE_AUTO` / `SERVER_MODE_CPU` / `SERVER_MODE_GPU`）及 `--gpu_id`。
   - `CPU` 模式强制关闭 CUDA 与 CUDA Graph；`GPU` 模式启动期强校验 CUDA 可用性与卡号合法性。
-  - 提供独立构建脚本 [`scripts/build_cpu.sh`](scripts/build_cpu.sh) / [`scripts/build_gpu.sh`](scripts/build_gpu.sh)（支持 CMake 与 `--bazel`），以及独立镜像 [`docker/cpu.Dockerfile`](docker/cpu.Dockerfile) / [`docker/gpu.Dockerfile`](docker/gpu.Dockerfile)（Ubuntu 24.04，内置 gRPC 1.51+、jemalloc 5.3.0 `--enable-prof`、`jeprof` 与 LibTorch 2.6.0）。
+  - 提供独立构建脚本 [`scripts/build_cpu.sh`](scripts/build_cpu.sh) / [`scripts/build_gpu.sh`](scripts/build_gpu.sh)（支持 CMake 与 `--bazel`），以及独立镜像 [`docker/cpu.Dockerfile`](docker/cpu.Dockerfile) / [`docker/gpu.Dockerfile`](docker/gpu.Dockerfile)（Ubuntu 24.04，内置 gRPC 1.51+、jemalloc 5.3.0 `--enable-prof`、`jeprof` 与 **LibTorch 2.16.0** / CUDA 13.0）。
 - **TF-Serving 风格多模型 / 多版本动态管理（无多平台抽象）**
   - **版本策略**：`Latest(num_versions)`、`All`、`Specific`，统一采用 **Load-before-Unload**（先加载新版本成功，再卸载淘汰/删除版本）。
   - **版本标签 (`version_labels`)**：配置中为指定版本号绑定标签（优先级高于 `feature.txt` 中的 `label`），可热更新路由而无需重载模型权重。
@@ -60,7 +60,7 @@ gRPC Client (KServe Predict V2 / ProfileService)
 - **事件驱动异步动态 Batching & 性能优化**
   - **gRPC Async Callback API**：`KServeImpl` 基于 `GRPCInferenceService::CallbackService` 与 `ServerUnaryReactor`，请求在 Batch 等待与推理期间不阻塞 gRPC 线程。
   - **Zero-protobuf-merge**：直接在 Tensor 层完成批量合并与结果切片，避免中间 Protobuf 二次拷贝。
-  - **CUDA Stream 池 + CUDA Graph 缓存**：每个模型支持配置 `cuda_stream_pool_size` 与 `enable_cuda_graph` / `cuda_graph_warmup_iters`，配合 `allowed_batch_sizes` 固定档位捕获复用 CUDA Graph，失败自动回退 eager stream。
+  - **CUDA Stream 池 + CUDA Graph 缓存**：每个模型支持配置 `cuda_stream_pool_size` 与 `enable_cuda_graph` / `cuda_graph_warmup_iters`，内部全程使用 `c10::cuda::CUDAGuard` 绑定目标 GPU（多卡安全），配合 `allowed_batch_sizes` 固定档位捕获复用 CUDA Graph，失败自动回退 eager stream。
   - **jemalloc + 对象池 + Host Buffer 池**：
     - `ObjectPool<PredictContext>`、`ObjectPool<BatchTask>` 复用请求上下文与任务对象。
     - `HostBufferPool`（4 KB ~ 64 MB 2^k 分桶，可配置 `host_buffer_pool_max_bytes`）复用 64B 对齐 CPU 内存或 CUDA pinned memory。
@@ -130,6 +130,9 @@ gRPC Client (KServe Predict V2 / ProfileService)
 # 同时导出 TorchScript (model.pt) 与动态 batch AOTInductor (model.pt2)
 python3 example/export_aoti.py --out-dir data/export --format both --device cpu --max-batch 64
 
+# 导出 CUDA BF16 + max_autotune 优化的 AOTI 包
+python3 example/export_aoti.py --out-dir data/model_aoti/20261227 --format aoti --device cuda --dtype bf16 --max-autotune --max-batch 64
+
 # 生成预热文件 warmup.bin
 ./build_cpu/build_warmup --input=example/request_2.json --output=data/model_1/20220101/warmup.bin
 ```
@@ -138,14 +141,14 @@ python3 example/export_aoti.py --out-dir data/export --format both --device cpu 
 
 ### 方式一：使用编译脚本分别编译 CPU / GPU 目标
 
-依赖：CMake >= 3.18、Ubuntu 24.04（gRPC >= 1.51 稳定提供 `CallbackService`）、LibTorch 2.6+、Protobuf、Boost、glog、gflags、Abseil、prometheus-cpp、jemalloc（建议 `--enable-prof` 编译，缺省时自动降级关闭）。
+依赖：CMake >= 3.18、Ubuntu 24.04（gRPC >= 1.51 稳定提供 `CallbackService`）、LibTorch 2.16.0（向下兼容 2.6+，PyTorch 2.7+ 官方 Linux 包默认 C++11 ABI 且文件名简化为 `libtorch-shared-with-deps-*.zip`）、Protobuf、Boost、glog、gflags、Abseil、prometheus-cpp、jemalloc（建议 `--enable-prof` 编译，缺省时自动降级关闭）。CMake 支持 `-DINFER_CXX_STANDARD=17|20`（默认 `17`）并自动继承 `${TORCH_CXX_FLAGS}`。
 
 ```bash
 # 编译 CPU 目标并运行单元测试（产物在 build_cpu/）
 ./scripts/build_cpu.sh --torch-root /opt/libtorch --build-type Release --test
 
-# 编译 GPU 目标并运行单元测试（产物在 build_gpu/，需 CUDA LibTorch 与 CUDA Toolkit）
-./scripts/build_gpu.sh --torch-root /opt/libtorch_cu126 --build-type Release --test
+# 编译 GPU 目标并运行单元测试（产物在 build_gpu/，需 CUDA 13.0 LibTorch 与 CUDA Toolkit）
+./scripts/build_gpu.sh --torch-root /opt/libtorch_cu130 --build-type Release --test
 ```
 
 ### 方式二：Bazel（Bzlmod）构建与测试
@@ -157,25 +160,27 @@ python3 example/export_aoti.py --out-dir data/export --format both --device cpu 
 TORCH_ROOT=/opt/libtorch bazel build --config=cpu --config=release //:torch_server //:build_warmup
 TORCH_ROOT=/opt/libtorch bazel test --config=cpu //tests:test_batch_scheduler //tests:test_pools_and_profiler
 
-TORCH_ROOT=/opt/libtorch_cu126 CUDA_HOME=/usr/local/cuda bazel build --config=gpu --config=release //:torch_server
+TORCH_ROOT=/opt/libtorch_cu130 CUDA_HOME=/usr/local/cuda bazel build --config=gpu --config=release //:torch_server
 
 # 关闭 jemalloc 构建
 bazel build --config=cpu --config=no_jemalloc //:torch_server
 
 # 或复用脚本的 --bazel 参数
 ./scripts/build_cpu.sh --bazel --torch-root /opt/libtorch --test
-./scripts/build_gpu.sh --bazel --torch-root /opt/libtorch_cu126 --cuda-home /usr/local/cuda --test
+./scripts/build_gpu.sh --bazel --torch-root /opt/libtorch_cu130 --cuda-home /usr/local/cuda --test
 ```
 
 ### 方式三：构建 CPU / GPU 两个 Docker 镜像
 
 ```bash
-# CPU 镜像（Ubuntu 24.04 + jemalloc 5.3.0 + LibTorch 2.6.0 CPU）
+# CPU 镜像（Ubuntu 24.04 + jemalloc 5.3.0 + LibTorch 2.16.0 CPU）
 docker build -f docker/cpu.Dockerfile -t infer_server:cpu .
+# 可按需覆盖版本：--build-arg PYTORCH_VERSION=2.16.0
 docker run --rm -p 8080:8080 -p 9090:9090 -v /tmp/infer_profiles:/tmp/infer_profiles infer_server:cpu
 
-# GPU 镜像（CUDA 12.6.3 cuDNN Ubuntu 24.04 + jemalloc 5.3.0 + LibTorch 2.6.0 cu126）
+# GPU 镜像（CUDA 13.0.3 cuDNN Ubuntu 24.04 + jemalloc 5.3.0 + LibTorch 2.16.0 cu130）
 docker build -f docker/gpu.Dockerfile -t infer_server:gpu .
+# 可按需覆盖 CUDA/PyTorch 版本：--build-arg CUDA_IMAGE_TAG=12.8.1-cudnn-devel-ubuntu24.04 --build-arg PYTORCH_CUDA_TAG=cu128
 docker run --rm --gpus all -p 8080:8080 -p 9090:9090 -v /tmp/infer_profiles:/tmp/infer_profiles infer_server:gpu
 ```
 
@@ -274,8 +279,8 @@ infer_server/
 │   ├── extensions.bzl          # local_deps Bzlmod 扩展
 │   └── local_deps.bzl          # LibTorch / CUDA / jemalloc 仓库规则
 ├── docker/
-│   ├── cpu.Dockerfile          # CPU 镜像 (Ubuntu 24.04 + jemalloc + LibTorch 2.6 CPU)
-│   └── gpu.Dockerfile          # GPU 镜像 (CUDA 12.6.3 cuDNN + jemalloc + LibTorch 2.6 cu126)
+│   ├── cpu.Dockerfile          # CPU 镜像 (Ubuntu 24.04 + jemalloc + LibTorch 2.16.0 CPU)
+│   └── gpu.Dockerfile          # GPU 镜像 (CUDA 13.0.3 cuDNN + jemalloc + LibTorch 2.16.0 cu130)
 ├── scripts/
 │   ├── build_cpu.sh            # CPU 编译脚本 (CMake / --bazel)
 │   └── build_gpu.sh            # GPU 编译脚本 (CMake / --bazel)
