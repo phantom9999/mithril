@@ -21,4 +21,6 @@ message BuilderConfig {
   repeated TaskConfig tasks = 1;
   string output_path = 2;
   uint32 omp_threads = 3;
+  DeviceMode device_mode = 4;
+  GpuConfig gpu_config = 5;
 }

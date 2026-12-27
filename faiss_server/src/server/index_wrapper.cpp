@@ -4,6 +4,7 @@
 #include <exception>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <utility>
 
 #include <absl/strings/str_cat.h>
@@ -17,11 +18,15 @@
 #include "common/constants.h"
 #include "common/path.h"
 #include "common/vector_utils.h"
+#include "faiss_ext/gpu_resources.h"
 
 bool IndexWrapper::Init(const std::string& path,
                         uint64_t version,
                         const proto::ModelConfig& model_config,
-                        bool default_use_mmap) {
+                        bool default_use_mmap,
+                        std::shared_ptr<const GpuResourcePool> gpu_pool) {
+  gpu_pool_ = std::move(gpu_pool);
+
   const std::string manifest_path = absl::StrCat(path, "/", kManifestFileName);
   proto::VersionManifest manifest;
   if (!ConfigLoader::LoadPb(manifest_path, &manifest)) {
@@ -53,7 +58,8 @@ bool IndexWrapper::Init(const std::string& path,
   std::vector<std::string> debugs;
   debugs.reserve(indexes_.size());
   for (const auto& [name, loaded] : indexes_) {
-    debugs.push_back(absl::StrCat(name, "<", loaded.index->ntotal, ",", loaded.index->d, ">"));
+    debugs.push_back(absl::StrCat(name, "<", loaded.index->ntotal, ",", loaded.index->d, ",",
+                                  loaded.on_gpu ? "GPU" : "CPU", ">"));
   }
   LOG(INFO) << "load " << path << " version=" << version_ << " success, [" << absl::StrJoin(debugs, ", ") << "]";
   return true;
@@ -103,11 +109,20 @@ SearchStatus IndexWrapper::Search(const SearchParam& param,
   std::vector<faiss::idx_t> ids(result_size, -1);
   std::vector<float> scores(result_size, 0.0f);
   try {
-    index->search(static_cast<faiss::idx_t>(query_size),
-                  query_ptr,
-                  static_cast<faiss::idx_t>(topk),
-                  scores.data(),
-                  ids.data());
+    if (loaded.on_gpu && gpu_pool_ != nullptr) {
+      std::lock_guard<std::mutex> lock(gpu_pool_->GetSearchMutex(loaded.gpu_multi, loaded.gpu_device_id));
+      index->search(static_cast<faiss::idx_t>(query_size),
+                    query_ptr,
+                    static_cast<faiss::idx_t>(topk),
+                    scores.data(),
+                    ids.data());
+    } else {
+      index->search(static_cast<faiss::idx_t>(query_size),
+                    query_ptr,
+                    static_cast<faiss::idx_t>(topk),
+                    scores.data(),
+                    ids.data());
+    }
   } catch (const std::exception& e) {
     LOG(WARNING) << "search error on index " << index_name << ": " << e.what();
     return SearchStatus::FAISS_ERROR;
@@ -180,13 +195,16 @@ bool IndexWrapper::LoadFaiss(const std::string& path,
     }
 
     bool use_mmap = default_use_mmap;
+    bool force_cpu = false;
     std::string search_params;
     if (opt_it != option_map.end()) {
       use_mmap = default_use_mmap || opt_it->second.use_mmap();
+      force_cpu = opt_it->second.force_cpu();
       search_params = opt_it->second.search_params();
     }
 
-    const int io_flags = use_mmap ? (faiss::IO_FLAG_MMAP | faiss::IO_FLAG_READ_ONLY) : 0;
+    const bool want_gpu = (gpu_pool_ != nullptr) && !force_cpu;
+    const int io_flags = (!want_gpu && use_mmap) ? (faiss::IO_FLAG_MMAP | faiss::IO_FLAG_READ_ONLY) : 0;
     const std::string file_path = absl::StrCat(path, "/", file_name);
 
     std::unique_ptr<faiss::Index> index;
@@ -211,15 +229,43 @@ bool IndexWrapper::LoadFaiss(const std::string& path,
       return false;
     }
 
-    if (!search_params.empty()) {
+    bool on_gpu = false;
+    bool gpu_multi = false;
+    int gpu_device_id = -1;
+    if (want_gpu) {
       try {
-        faiss::ParameterSpace params;
-        params.set_index_parameters(index.get(), search_params);
-        LOG(INFO) << "applied search_params '" << search_params << "' to index " << index_name;
+        auto gpu_index = gpu_pool_->CloneCpuToGpu(index.get(), &gpu_multi, &gpu_device_id);
+        if (gpu_index != nullptr) {
+          index = std::move(gpu_index);
+          on_gpu = true;
+        }
       } catch (const std::exception& e) {
-        LOG(WARNING) << "apply search_params '" << search_params << "' failed on " << index_name
-                     << ": " << e.what();
-        return false;
+        if (gpu_pool_->fallback_to_cpu()) {
+          LOG(WARNING) << "GPU clone failed for " << index_name
+                       << ", falling back to CPU: " << e.what();
+        } else {
+          LOG(WARNING) << "GPU clone failed for " << index_name << ": " << e.what();
+          return false;
+        }
+      }
+    }
+
+    if (!search_params.empty()) {
+      if (on_gpu) {
+        if (!gpu_pool_->ApplyGpuSearchParams(index.get(), search_params)) {
+          return false;
+        }
+        LOG(INFO) << "applied GPU search_params '" << search_params << "' to index " << index_name;
+      } else {
+        try {
+          faiss::ParameterSpace params;
+          params.set_index_parameters(index.get(), search_params);
+          LOG(INFO) << "applied CPU search_params '" << search_params << "' to index " << index_name;
+        } catch (const std::exception& e) {
+          LOG(WARNING) << "apply search_params '" << search_params << "' failed on " << index_name
+                       << ": " << e.what();
+          return false;
+        }
       }
     }
 
@@ -227,6 +273,9 @@ bool IndexWrapper::LoadFaiss(const std::string& path,
     loaded.index = std::move(index);
     loaded.metric_type = meta.metric_type();
     loaded.factory_desc = meta.factory_desc();
+    loaded.on_gpu = on_gpu;
+    loaded.gpu_multi = gpu_multi;
+    loaded.gpu_device_id = gpu_device_id;
     indexes_[index_name] = std::move(loaded);
   }
   return true;
@@ -246,6 +295,7 @@ void IndexWrapper::Status(std::vector<IndexStatusInfo>* status) const {
     info.length = static_cast<uint64_t>(loaded.index->ntotal);
     info.dim = static_cast<uint64_t>(loaded.index->d);
     info.metric_type = loaded.metric_type;
+    info.on_gpu = loaded.on_gpu;
     status->push_back(std::move(info));
   }
 }

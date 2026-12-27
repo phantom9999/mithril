@@ -2,10 +2,13 @@ syntax = "proto3";
 
 package proto;
 
+import "index_constants.proto";
+
 message IndexLoadOption {
   string index_name = 1;
   string search_params = 2;
   bool use_mmap = 3;
+  bool force_cpu = 4;
 }
 
 message ModelConfig {
@@ -27,4 +30,6 @@ message ServerConfig {
   uint32 max_topk = 4;
   uint32 max_query_size = 5;
   uint32 max_message_size_mb = 6;
+  DeviceMode device_mode = 7;
+  GpuConfig gpu_config = 8;
 }

@@ -1,0 +1,48 @@
+tasks: {
+  model_name: "DSSM_V1"
+  input_path: "."
+  indexes: {
+    index_name: "DEFAULT"
+    factory_desc: "Flat"
+    metric_type: METRIC_L2
+  }
+  indexes: {
+    index_name: "IVF100"
+    factory_desc: "IVF100,Flat"
+    metric_type: METRIC_COSINE
+    train_sample_size: 50000
+  }
+  indexes: {
+    index_name: "HNSW32"
+    factory_desc: "HNSW32"
+    metric_type: METRIC_INNER_PRODUCT
+  }
+}
+
+tasks: {
+  model_name: "DSSM_V2"
+  input_path: "."
+  indexes: {
+    index_name: "DEFAULT"
+    factory_desc: "Flat"
+    metric_type: METRIC_L2
+  }
+  indexes: {
+    index_name: "PCA80_Flat"
+    factory_desc: "PCA80,Flat"
+    metric_type: METRIC_L2
+    train_sample_size: 50000
+  }
+}
+
+output_path: "index"
+omp_threads: 0
+device_mode: DEVICE_GPU
+
+gpu_config: {
+  device_ids: 0
+  temp_memory_mb: 512
+  use_float16: false
+  shard: false
+  fallback_to_cpu: true
+}

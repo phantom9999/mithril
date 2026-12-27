@@ -26,6 +26,7 @@
 #include "common/path.h"
 #include "common/timer.h"
 #include "common/vector_utils.h"
+#include "faiss_ext/gpu_resources.h"
 
 namespace {
 
@@ -84,8 +85,10 @@ std::vector<float> SampleVectors(const float* data, size_t total, size_t dim, si
 
 }  // namespace
 
-BuildTask::BuildTask(const proto::TaskConfig& task_config, const std::string& output_path)
-    : task_config_(task_config), output_path_(output_path) {}
+BuildTask::BuildTask(const proto::TaskConfig& task_config,
+                     const std::string& output_path,
+                     std::shared_ptr<GpuResourcePool> gpu_pool)
+    : task_config_(task_config), output_path_(output_path), gpu_pool_(std::move(gpu_pool)) {}
 
 bool BuildTask::BuildIndex() {
   const std::string& model_name = task_config_.model_name();
@@ -305,16 +308,35 @@ bool BuildTask::WriteMultiIndex(const std::string& model_dir, proto::VersionMani
       data_ptr = normalized_matrix.data();
     }
 
-    std::unique_ptr<faiss::Index> index;
+    std::unique_ptr<faiss::Index> active_index;
     try {
-      index.reset(faiss::index_factory(static_cast<int>(dim_), factory_desc.c_str(), faiss_metric));
+      active_index.reset(faiss::index_factory(static_cast<int>(dim_), factory_desc.c_str(), faiss_metric));
     } catch (const std::exception& e) {
       LOG(WARNING) << "create index " << index_name << " (" << factory_desc << ") error: " << e.what();
       return false;
     }
-    if (index == nullptr) {
+    if (active_index == nullptr) {
       LOG(WARNING) << "create index " << index_name << " (" << factory_desc << ") returned null";
       return false;
+    }
+
+    bool built_on_gpu = false;
+    if (gpu_pool_ != nullptr) {
+      try {
+        auto gpu_index = gpu_pool_->CloneCpuToGpu(active_index.get(), nullptr, nullptr);
+        if (gpu_index != nullptr) {
+          active_index = std::move(gpu_index);
+          built_on_gpu = true;
+        }
+      } catch (const std::exception& e) {
+        if (gpu_pool_->fallback_to_cpu()) {
+          LOG(WARNING) << "GPU clone failed for " << index_name << " (" << factory_desc
+                       << "), falling back to CPU: " << e.what();
+        } else {
+          LOG(WARNING) << "GPU clone failed for " << index_name << " (" << factory_desc << "): " << e.what();
+          return false;
+        }
+      }
     }
 
     uint64_t train_ms = 0;
@@ -322,14 +344,14 @@ bool BuildTask::WriteMultiIndex(const std::string& model_dir, proto::VersionMani
     uint64_t write_ms = 0;
 
     try {
-      if (!index->is_trained) {
+      if (!active_index->is_trained) {
         Timer train_timer;
         const size_t sample_size = static_cast<size_t>(spec.train_sample_size());
         if (sample_size > 0 && sample_size < length_) {
           std::vector<float> train_buf = SampleVectors(data_ptr, length_, dim_, sample_size);
-          index->train(static_cast<faiss::idx_t>(sample_size), train_buf.data());
+          active_index->train(static_cast<faiss::idx_t>(sample_size), train_buf.data());
         } else {
-          index->train(static_cast<faiss::idx_t>(length_), data_ptr);
+          active_index->train(static_cast<faiss::idx_t>(length_), data_ptr);
         }
         train_ms = train_timer.MsCost();
       }
@@ -337,7 +359,7 @@ bool BuildTask::WriteMultiIndex(const std::string& model_dir, proto::VersionMani
       Timer add_timer;
       for (size_t offset = 0; offset < length_; offset += kAddBatchSize) {
         const size_t batch = std::min(kAddBatchSize, length_ - offset);
-        index->add(static_cast<faiss::idx_t>(batch), data_ptr + offset * static_cast<size_t>(dim_));
+        active_index->add(static_cast<faiss::idx_t>(batch), data_ptr + offset * static_cast<size_t>(dim_));
       }
       add_ms = add_timer.MsCost();
     } catch (const std::exception& e) {
@@ -345,11 +367,27 @@ bool BuildTask::WriteMultiIndex(const std::string& model_dir, proto::VersionMani
       return false;
     }
 
+    std::unique_ptr<faiss::Index> index_to_write;
+    if (built_on_gpu) {
+      try {
+        index_to_write = gpu_pool_->CloneGpuToCpu(active_index.get());
+      } catch (const std::exception& e) {
+        LOG(WARNING) << "convert GPU index back to CPU failed for " << index_name << ": " << e.what();
+        return false;
+      }
+      if (index_to_write == nullptr) {
+        LOG(WARNING) << "convert GPU index back to CPU returned null for " << index_name;
+        return false;
+      }
+    } else {
+      index_to_write = std::move(active_index);
+    }
+
     const std::string file_name = GetIndexFileName(index_name);
     const std::string file_path = absl::StrCat(model_dir, "/", file_name);
     try {
       Timer write_timer;
-      faiss::write_index(index.get(), file_path.c_str());
+      faiss::write_index(index_to_write.get(), file_path.c_str());
       write_ms = write_timer.MsCost();
     } catch (const std::exception& e) {
       LOG(WARNING) << "write " << file_path << " error: " << e.what();
@@ -362,10 +400,11 @@ bool BuildTask::WriteMultiIndex(const std::string& model_dir, proto::VersionMani
     meta->set_factory_desc(factory_desc);
     meta->set_metric_type(spec.metric_type());
     meta->set_dim(dim_);
-    meta->set_ntotal(static_cast<uint64_t>(index->ntotal));
+    meta->set_ntotal(static_cast<uint64_t>(index_to_write->ntotal));
 
-    LOG(INFO) << "built index " << index_name << " (" << factory_desc << ") metric="
-              << proto::MetricType_Name(spec.metric_type()) << " ntotal=" << index->ntotal
+    LOG(INFO) << "built index " << index_name << " (" << factory_desc << ") device="
+              << (built_on_gpu ? "GPU" : "CPU") << " metric="
+              << proto::MetricType_Name(spec.metric_type()) << " ntotal=" << index_to_write->ntotal
               << " train=" << train_ms << "ms add=" << add_ms << "ms write=" << write_ms << "ms";
   }
 

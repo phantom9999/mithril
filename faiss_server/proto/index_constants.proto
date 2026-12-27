@@ -8,6 +8,19 @@ enum MetricType {
   METRIC_COSINE = 2;
 }
 
+enum DeviceMode {
+  DEVICE_CPU = 0;
+  DEVICE_GPU = 1;
+}
+
+message GpuConfig {
+  repeated int32 device_ids = 1;
+  uint64 temp_memory_mb = 2;
+  bool use_float16 = 3;
+  bool shard = 4;
+  bool fallback_to_cpu = 5;
+}
+
 message IndexFileMeta {
   string index_name = 1;
   string file_name = 2;

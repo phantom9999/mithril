@@ -1,0 +1,9 @@
+build/
+build_cpu/
+build_gpu/
+cmake-build-debug/
+.idea/
+index/
+*.dat
+*.source.txt
+*.meta.txt

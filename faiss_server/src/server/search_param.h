@@ -38,6 +38,7 @@ struct IndexStatusInfo {
   uint64_t length{0};
   uint64_t dim{0};
   proto::MetricType metric_type{proto::METRIC_L2};
+  bool on_gpu{false};
 };
 
 struct ModelStatusInfo {

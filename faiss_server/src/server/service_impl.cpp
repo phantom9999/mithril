@@ -120,6 +120,7 @@ grpc::Status ServiceImpl::Status(::grpc::ServerContext* context,
       index_status->set_length(idx.length);
       index_status->set_dim(idx.dim);
       index_status->set_metric_type(idx.metric_type);
+      index_status->set_on_gpu(idx.on_gpu);
     }
   }
   return grpc::Status::OK;

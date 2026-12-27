@@ -16,7 +16,10 @@ IndexManager::~IndexManager() {
   Stop();
 }
 
-bool IndexManager::Init(const proto::IndexConfig& index_config, uint32_t max_topk, uint32_t max_query_size) {
+bool IndexManager::Init(const proto::IndexConfig& index_config,
+                        uint32_t max_topk,
+                        uint32_t max_query_size,
+                        std::shared_ptr<const GpuResourcePool> gpu_pool) {
   if (index_config.index_path().empty()) {
     LOG(WARNING) << "index_path is empty";
     return false;
@@ -31,6 +34,7 @@ bool IndexManager::Init(const proto::IndexConfig& index_config, uint32_t max_top
   default_use_mmap_ = index_config.default_use_mmap();
   max_topk_ = max_topk > 0 ? max_topk : 1000;
   max_query_size_ = max_query_size > 0 ? max_query_size : 1024;
+  gpu_pool_ = std::move(gpu_pool);
 
   model_slots_.clear();
   for (const auto& sub_config : index_config.model_config()) {
@@ -143,7 +147,7 @@ void IndexManager::LoadModel() {
     auto new_index = boost::make_shared<IndexWrapper>();
     const auto version_path = model_dir / std::to_string(new_version);
     Timer timer;
-    if (!new_index->Init(version_path.string(), new_version, slot->config_, default_use_mmap_)) {
+    if (!new_index->Init(version_path.string(), new_version, slot->config_, default_use_mmap_, gpu_pool_)) {
       slot->last_failed_version_ = new_version;
       LOG(WARNING) << "model " << model_name << " load version " << new_version << " failed, will skip until newer version";
       continue;

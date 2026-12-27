@@ -45,6 +45,7 @@ message IndexStatus {
   uint64 dim = 2;
   uint64 length = 3;
   MetricType metric_type = 4;
+  bool on_gpu = 5;
 }
 
 message ModelStatus {

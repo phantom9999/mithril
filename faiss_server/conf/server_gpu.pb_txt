@@ -1,0 +1,38 @@
+index_config: {
+  index_path: "index"
+  reload_interval_sec: 10
+  default_use_mmap: false
+
+  model_config: {
+    model_name: "DSSM_V1"
+    load_all_from_manifest: true
+    index_options: {
+      index_name: "IVF100"
+      search_params: "nprobe=16"
+    }
+    index_options: {
+      index_name: "HNSW32"
+      search_params: "efSearch=64"
+      force_cpu: true
+    }
+  }
+
+  model_config: {
+    model_name: "DSSM_V2"
+    load_all_from_manifest: true
+  }
+}
+
+omp_threads: 1
+max_topk: 1000
+max_query_size: 1024
+max_message_size_mb: 64
+device_mode: DEVICE_GPU
+
+gpu_config: {
+  device_ids: 0
+  temp_memory_mb: 512
+  use_float16: false
+  shard: false
+  fallback_to_cpu: true
+}

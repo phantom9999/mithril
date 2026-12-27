@@ -18,12 +18,17 @@
 #include "server/index_wrapper.h"
 #include "server/search_param.h"
 
+class GpuResourcePool;
+
 class IndexManager {
  public:
   IndexManager() = default;
   ~IndexManager();
 
-  bool Init(const proto::IndexConfig& index_config, uint32_t max_topk, uint32_t max_query_size);
+  bool Init(const proto::IndexConfig& index_config,
+            uint32_t max_topk,
+            uint32_t max_query_size,
+            std::shared_ptr<const GpuResourcePool> gpu_pool = nullptr);
 
   bool Stop();
 
@@ -44,6 +49,7 @@ class IndexManager {
 
  private:
   std::unordered_map<std::string, std::unique_ptr<ModelSlot>> model_slots_;
+  std::shared_ptr<const GpuResourcePool> gpu_pool_;
   std::string index_path_;
   uint32_t reload_interval_sec_{10};
   bool default_use_mmap_{false};
