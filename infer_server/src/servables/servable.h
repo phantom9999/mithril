@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -21,6 +22,8 @@ class IServable {
   virtual ~IServable() = default;
   virtual bool Init(const std::string& path) = 0;
   virtual PredictStatus Predict(const std::shared_ptr<PredictContext>& predict_context);
+  virtual void PredictAsync(const std::shared_ptr<PredictContext>& predict_context,
+                            std::function<void(PredictStatus)> callback);
   virtual PredictStatus PredictWithoutCheck(const std::shared_ptr<PredictContext>& predict_context) = 0;
   virtual PredictStatus PredictBatch(const std::vector<std::shared_ptr<PredictContext>>& contexts,
                                      uint32_t padded_batch_size = 0,

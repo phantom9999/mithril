@@ -1,8 +1,10 @@
 #include "batch_servable.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <future>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -223,105 +225,149 @@ bool BatchServable::Init(const std::string& path) {
   return true;
 }
 
-PredictStatus BatchServable::PredictLargeSplit(const std::shared_ptr<PredictContext>& predict_context,
-                                               size_t total_items,
-                                               size_t max_chunk_size) {
+void BatchServable::PredictLargeSplitAsync(const std::shared_ptr<PredictContext>& predict_context,
+                                           size_t total_items,
+                                           size_t max_chunk_size,
+                                           std::function<void(PredictStatus)> callback) {
   const size_t num_chunks = (total_items + max_chunk_size - 1) / max_chunk_size;
-  std::vector<inference::ModelInferRequest> chunk_requests(num_chunks);
-  std::vector<inference::ModelInferResponse> chunk_responses(num_chunks);
-  std::vector<std::future<PredictStatus>> futures;
-  futures.reserve(num_chunks);
+
+  struct AsyncSplitState {
+    std::shared_ptr<PredictContext> parent_context;
+    std::function<void(PredictStatus)> final_cb;
+    std::vector<inference::ModelInferRequest> chunk_requests;
+    std::vector<inference::ModelInferResponse> chunk_responses;
+    std::atomic<size_t> remaining{0};
+    std::atomic<bool> failed{false};
+    std::mutex err_mutex;
+    PredictStatus first_error;
+  };
+
+  auto state = std::make_shared<AsyncSplitState>();
+  state->parent_context = predict_context;
+  state->final_cb = std::move(callback);
+  state->chunk_requests.resize(num_chunks);
+  state->chunk_responses.resize(num_chunks);
+  state->remaining.store(num_chunks, std::memory_order_relaxed);
 
   size_t offset = 0;
   for (size_t i = 0; i < num_chunks; ++i) {
     const size_t count = std::min(max_chunk_size, total_items - offset);
-    SliceRequestChunk(*predict_context->request_, offset, count, &chunk_requests[i]);
+    SliceRequestChunk(*predict_context->request_, offset, count, &state->chunk_requests[i]);
     offset += count;
 
-    auto chunk_ctx = std::make_shared<PredictContext>(&chunk_requests[i], &chunk_responses[i]);
+    auto chunk_ctx = PredictContext::Acquire(&state->chunk_requests[i], &state->chunk_responses[i]);
     chunk_ctx->time_state_.before_check_us = predict_context->time_state_.before_check_us;
     chunk_ctx->time_state_.after_check_us = predict_context->time_state_.after_check_us;
 
-    auto task = std::make_shared<BatchTask>();
+    auto task = BatchTask::Acquire();
     task->servable = servable_;
     task->context = chunk_ctx;
     task->size = count;
     task->enqueue_unix_us = StopWatch::NowMicros();
-    auto fu = task->promise.get_future();
+    task->on_complete = [state](PredictStatus st) {
+      if (!st.Ok()) {
+        bool expected = false;
+        if (state->failed.compare_exchange_strong(expected, true)) {
+          std::lock_guard<std::mutex> lock(state->err_mutex);
+          state->first_error = std::move(st);
+        }
+      }
+      if (state->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        PredictStatus final_status;
+        if (state->failed.load(std::memory_order_acquire)) {
+          std::lock_guard<std::mutex> lock(state->err_mutex);
+          final_status = state->first_error;
+        } else {
+          StitchChunkResponses(state->chunk_responses, state->parent_context->response_);
+          state->parent_context->time_state_.after_unpack_us = StopWatch::NowMicros();
+          final_status = {PredictStatus::OK};
+        }
+        if (state->final_cb) {
+          state->final_cb(std::move(final_status));
+        }
+      }
+    };
 
     bool notify_now = false;
     bool has_new_deadline = false;
     std::chrono::steady_clock::time_point new_deadline{};
     auto enqueue_status = servable_queue_->AddTask(task, &notify_now, &has_new_deadline, &new_deadline);
     if (!enqueue_status.Ok()) {
-      return enqueue_status;
+      task->on_complete(enqueue_status);
+      continue;
     }
     if (scheduler_ != nullptr) {
       scheduler_->NotifyTaskAdded(servable_queue_, notify_now, has_new_deadline, new_deadline);
     }
-    futures.push_back(std::move(fu));
   }
-
-  for (auto& fu : futures) {
-    try {
-      auto status = fu.get();
-      if (!status.Ok()) {
-        return status;
-      }
-    } catch (...) {
-      return {PredictStatus::PREDICT_ERROR, "split batch future failed"};
-    }
-  }
-
-  StitchChunkResponses(chunk_responses, predict_context->response_);
-  predict_context->time_state_.after_unpack_us = StopWatch::NowMicros();
-  return {PredictStatus::OK};
 }
 
-PredictStatus BatchServable::Predict(const std::shared_ptr<PredictContext>& predict_context) {
+void BatchServable::PredictAsync(const std::shared_ptr<PredictContext>& predict_context,
+                                 std::function<void(PredictStatus)> callback) {
+  if (!callback) {
+    return;
+  }
   if (servable_ == nullptr) {
-    return {PredictStatus::NULLPTR, "underlying servable is null"};
+    callback({PredictStatus::NULLPTR, "underlying servable is null"});
+    return;
   }
   if (servable_queue_ == nullptr || scheduler_ == nullptr) {
-    return servable_->Predict(predict_context);
+    callback(servable_->Predict(predict_context));
+    return;
   }
 
   auto check_status = servable_->Check(predict_context);
   if (!check_status.Ok()) {
-    return check_status;
+    callback(std::move(check_status));
+    return;
   }
 
   const size_t item_count = CountItem(*predict_context->request_);
   if (item_count == 0) {
-    return {PredictStatus::ITEM_ERROR, "empty batch request"};
+    callback({PredictStatus::ITEM_ERROR, "empty batch request"});
+    return;
   }
 
   const auto& opts = servable_queue_->Options();
   if (item_count > opts.max_batch_size) {
     if (opts.enable_large_batch_splitting && opts.max_batch_size > 0) {
-      return PredictLargeSplit(predict_context, item_count, opts.max_batch_size);
+      PredictLargeSplitAsync(predict_context, item_count, opts.max_batch_size, std::move(callback));
+      return;
     }
-    return servable_->PredictWithoutCheck(predict_context);
+    callback(servable_->PredictWithoutCheck(predict_context));
+    return;
   }
 
-  auto task = std::make_shared<BatchTask>();
+  auto task = BatchTask::Acquire();
   task->servable = servable_;
   task->context = predict_context;
   task->size = item_count;
   task->enqueue_unix_us = StopWatch::NowMicros();
-  auto fu = task->promise.get_future();
+  task->on_complete = std::move(callback);
 
   bool notify_now = false;
   bool has_new_deadline = false;
   std::chrono::steady_clock::time_point new_deadline{};
   auto enqueue_status = servable_queue_->AddTask(task, &notify_now, &has_new_deadline, &new_deadline);
   if (!enqueue_status.Ok()) {
-    return enqueue_status;
+    auto cb = std::move(task->on_complete);
+    cb(std::move(enqueue_status));
+    return;
   }
   scheduler_->NotifyTaskAdded(servable_queue_, notify_now, has_new_deadline, new_deadline);
+}
 
+PredictStatus BatchServable::Predict(const std::shared_ptr<PredictContext>& predict_context) {
+  auto promise = std::make_shared<std::promise<PredictStatus>>();
+  auto future = promise->get_future();
+  PredictAsync(predict_context, [promise](PredictStatus st) {
+    try {
+      promise->set_value(std::move(st));
+    } catch (...) {
+    }
+  });
   try {
-    return fu.get();
+    return future.get();
   } catch (...) {
     return {PredictStatus::PREDICT_ERROR, "batch future error"};
   }

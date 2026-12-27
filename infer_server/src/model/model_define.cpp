@@ -30,4 +30,13 @@ const char* RuntimeBackendToString(RuntimeBackend backend) {
   return "unknown";
 }
 
+const char* ServerModeToString(ServerMode mode) {
+  switch (mode) {
+    case ServerMode::AUTO: return "auto";
+    case ServerMode::CPU: return "cpu";
+    case ServerMode::GPU: return "gpu";
+  }
+  return "unknown";
+}
+
 }

@@ -2,16 +2,19 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_join.h>
+#include <absl/time/clock.h>
 #include <glog/logging.h>
+#include <prometheus/summary.h>
 
 #include "model/model_manager.h"
 #include "model/predict_context.h"
+#include "profile/profiler.h"
 #include "servables/servable.h"
 #include "service/metrics.h"
-#include "utils/latency_guard.h"
 
 namespace torch::serving {
 namespace {
@@ -59,75 +62,133 @@ std::shared_ptr<IServable> GetServableBySpec(const std::shared_ptr<ModelManager>
   return nullptr;
 }
 
-PredictStatus PredictInner(const std::shared_ptr<IServable>& servable,
-                           const std::shared_ptr<PredictContext>& predict_context) {
-  auto status = servable->Predict(predict_context);
-  if (!status.Ok()) {
-    return status;
+class InferUnaryReactor final : public grpc::ServerUnaryReactor {
+ public:
+  InferUnaryReactor(const inference::ModelInferRequest* request,
+                    inference::ModelInferResponse* response,
+                    std::shared_ptr<Metrics> metrics,
+                    prometheus::Summary* service_summary,
+                    prometheus::Summary* model_summary,
+                    std::shared_ptr<IServable> servable)
+      : request_(request),
+        response_(response),
+        metrics_(std::move(metrics)),
+        service_summary_(service_summary),
+        model_summary_(model_summary),
+        servable_(std::move(servable)),
+        start_time_(absl::Now()),
+        trace_enabled_(ServerTraceRecorder::Global().IsActive()),
+        trace_start_us_(trace_enabled_ ? absl::ToUnixMicros(start_time_) : 0) {
+    model_name_ = request_ != nullptr ? request_->model_name() : "";
   }
 
-  if (VLOG_IS_ON(1)) {
-    int64_t item_size = 0;
-    std::vector<std::string> feature_names;
-    feature_names.reserve(predict_context->request_->inputs_size());
-    for (const auto& entry : predict_context->request_->inputs()) {
-      if (entry.shape_size() > 0) {
-        item_size = entry.shape(0);
-      }
-      feature_names.push_back(entry.name());
-    }
-    const auto* response = predict_context->response_;
-    VLOG(1) << response->model_name() << ":" << response->model_version()
-            << " (" << servable->GetBackendName() << ")"
-            << "; features:" << absl::StrJoin(feature_names, ",")
-            << "; items:" << item_size
-            << "; " << predict_context->time_state_.ToString();
+  void Start() {
+    auto ctx = PredictContext::Acquire(request_, response_);
+    servable_->PredictAsync(ctx, [this, ctx](PredictStatus status) { OnComplete(ctx, std::move(status)); });
   }
-  return {PredictStatus::OK};
-}
+
+  void OnDone() override { delete this; }
+
+ private:
+  void OnComplete(const PredictContextPtr& ctx, PredictStatus status) {
+    const absl::Time end_time = absl::Now();
+    const double latency_us = absl::ToDoubleMicroseconds(end_time - start_time_);
+    if (service_summary_ != nullptr) {
+      service_summary_->Observe(latency_us);
+    }
+    if (model_summary_ != nullptr) {
+      model_summary_->Observe(latency_us);
+    }
+    if (trace_enabled_) {
+      const int64_t end_us = absl::ToUnixMicros(end_time);
+      ServerTraceRecorder::Global().Record(
+          "grpc.ModelInfer",
+          "rpc",
+          trace_start_us_,
+          end_us - trace_start_us_,
+          absl::StrCat("{\"model\":\"", model_name_, "\"}"));
+    }
+
+    if (!status.Ok()) {
+      if (metrics_ != nullptr) {
+        metrics_->RecordRequest(model_name_, "ERROR");
+      }
+      Finish({ToGrpcCode(status.Code()), status.Message()});
+      return;
+    }
+
+    if (VLOG_IS_ON(1)) {
+      int64_t item_size = 0;
+      std::vector<std::string> feature_names;
+      feature_names.reserve(ctx->request_->inputs_size());
+      for (const auto& entry : ctx->request_->inputs()) {
+        if (entry.shape_size() > 0) {
+          item_size = entry.shape(0);
+        }
+        feature_names.push_back(entry.name());
+      }
+      VLOG(1) << ctx->response_->model_name() << ":" << ctx->response_->model_version()
+              << " (" << servable_->GetBackendName() << ")"
+              << "; features:" << absl::StrJoin(feature_names, ",")
+              << "; items:" << item_size
+              << "; " << ctx->time_state_.ToString();
+    }
+
+    if (metrics_ != nullptr) {
+      metrics_->RecordRequest(model_name_, "OK");
+    }
+    Finish(grpc::Status::OK);
+  }
+
+  const inference::ModelInferRequest* request_{nullptr};
+  inference::ModelInferResponse* response_{nullptr};
+  std::shared_ptr<Metrics> metrics_;
+  prometheus::Summary* service_summary_{nullptr};
+  prometheus::Summary* model_summary_{nullptr};
+  std::shared_ptr<IServable> servable_;
+  std::string model_name_;
+  absl::Time start_time_;
+  bool trace_enabled_{false};
+  int64_t trace_start_us_{0};
+};
 
 }  // namespace
 
-grpc::Status KServeImpl::ModelInfer(::grpc::ServerContext* /*context*/,
-                                    const ::inference::ModelInferRequest* request,
-                                    ::inference::ModelInferResponse* response) {
-  LatencyGuard service_lr(service_metrics_);
+grpc::ServerUnaryReactor* KServeImpl::ModelInfer(::grpc::CallbackServerContext* context,
+                                                 const ::inference::ModelInferRequest* request,
+                                                 ::inference::ModelInferResponse* response) {
   if (request == nullptr || response == nullptr) {
-    return {grpc::INTERNAL, "null request or response"};
+    auto* reactor = context->DefaultReactor();
+    reactor->Finish({grpc::INTERNAL, "null request or response"});
+    return reactor;
   }
   if (request->model_name().empty()) {
-    return {grpc::INVALID_ARGUMENT, "missing model_name"};
+    auto* reactor = context->DefaultReactor();
+    reactor->Finish({grpc::INVALID_ARGUMENT, "missing model_name"});
+    return reactor;
   }
   if (model_manager_ == nullptr) {
-    return {grpc::UNAVAILABLE, "model manager not initialized"};
+    auto* reactor = context->DefaultReactor();
+    reactor->Finish({grpc::UNAVAILABLE, "model manager not initialized"});
+    return reactor;
   }
-
-  prometheus::Summary* model_summary =
-      metrics_ != nullptr ? metrics_->GetOrCreateModelSummary(request->model_name()) : nullptr;
-  LatencyGuard model_lr(model_summary);
 
   auto servable = GetServableBySpec(model_manager_, *request);
   if (servable == nullptr) {
     if (metrics_ != nullptr) {
       metrics_->RecordRequest(request->model_name(), "NOT_FOUND");
     }
-    return {grpc::NOT_FOUND, absl::StrCat(request->model_name(), "'s servable not found")};
+    auto* reactor = context->DefaultReactor();
+    reactor->Finish({grpc::NOT_FOUND, absl::StrCat(request->model_name(), "'s servable not found")});
+    return reactor;
   }
 
-  auto predict_context = std::make_shared<PredictContext>(request, response);
-  auto status = PredictInner(servable, predict_context);
-  if (!status.Ok()) {
-    const auto code = ToGrpcCode(status.Code());
-    if (metrics_ != nullptr) {
-      metrics_->RecordRequest(request->model_name(), "ERROR");
-    }
-    return {code, status.Message()};
-  }
-
-  if (metrics_ != nullptr) {
-    metrics_->RecordRequest(request->model_name(), "OK");
-  }
-  return grpc::Status::OK;
+  prometheus::Summary* model_summary =
+      metrics_ != nullptr ? metrics_->GetOrCreateModelSummary(request->model_name()) : nullptr;
+  auto* reactor = new InferUnaryReactor(
+      request, response, metrics_, service_metrics_, model_summary, std::move(servable));
+  reactor->Start();
+  return reactor;
 }
 
 }

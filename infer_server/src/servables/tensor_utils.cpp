@@ -9,6 +9,8 @@
 #include <glog/logging.h>
 
 #include "kserve_predict_v2.pb.h"
+#include "profile/profiler.h"
+#include "utils/buffer_pool.h"
 
 namespace torch::serving {
 namespace {
@@ -277,6 +279,7 @@ PredictStatus BuildBatchedInputTensors(
     bool pad_variable_length_inputs,
     std::vector<torch::Tensor>* out_tensors,
     std::vector<size_t>* out_item_sizes) {
+  ScopedTraceSpan span("tensor.Pack", "tensor");
   if (out_tensors == nullptr || out_item_sizes == nullptr) {
     return {PredictStatus::NULLPTR, "output containers are null"};
   }
@@ -394,9 +397,25 @@ PredictStatus BuildBatchedInputTensors(
 
     const bool needs_zero_init = batch_padded || trailing_dim_mismatch;
     const bool pin_memory = device.is_cuda();
-    auto cpu_opts = torch::TensorOptions().dtype(scalar_type).device(torch::kCPU).pinned_memory(pin_memory);
-    torch::Tensor cpu_batch = needs_zero_init ? torch::zeros(target_shape, cpu_opts)
-                                              : torch::empty(target_shape, cpu_opts);
+    int64_t total_elems = 1;
+    for (int64_t d : target_shape) {
+      total_elems *= d;
+    }
+    const size_t total_bytes = static_cast<size_t>(total_elems) * elem_bytes;
+    auto cpu_opts = torch::TensorOptions().dtype(scalar_type).device(torch::kCPU);
+    auto host_buf = HostBufferPool::Global().Acquire(total_bytes, pin_memory);
+    torch::Tensor cpu_batch;
+    if (host_buf != nullptr) {
+      if (needs_zero_init && total_bytes > 0) {
+        std::memset(host_buf.get(), 0, total_bytes);
+      }
+      cpu_batch = torch::from_blob(
+          host_buf.get(), target_shape, [host_buf](void*) mutable { host_buf.reset(); }, cpu_opts);
+    } else {
+      auto fallback_opts = cpu_opts.pinned_memory(pin_memory);
+      cpu_batch = needs_zero_init ? torch::zeros(target_shape, fallback_opts)
+                                  : torch::empty(target_shape, fallback_opts);
+    }
 
     if (!trailing_dim_mismatch) {
       // Fast contiguous memcpy directly into the pre-allocated batch buffer.
@@ -448,6 +467,7 @@ PredictStatus UnpackBatchedOutputTensors(
     const std::vector<PredictContextPtr>& contexts,
     const std::vector<size_t>& item_sizes,
     ModelVersion version) {
+  ScopedTraceSpan span("tensor.Unpack", "tensor");
   if (contexts.size() != item_sizes.size()) {
     return {PredictStatus::INVALID_ARGUMENT, "contexts and item_sizes length mismatch"};
   }

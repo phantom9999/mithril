@@ -20,6 +20,12 @@ enum class RuntimeBackend {
   AOTI = 2,
 };
 
+enum class ServerMode {
+  AUTO = 0,
+  CPU = 1,
+  GPU = 2,
+};
+
 enum class ServableState {
   START = 0,
   LOADING = 1,
@@ -31,6 +37,7 @@ enum class ServableState {
 
 const char* ServableStateToString(ServableState state);
 const char* RuntimeBackendToString(RuntimeBackend backend);
+const char* ServerModeToString(ServerMode mode);
 
 struct ServableStateInfo {
   std::string model_name;
@@ -51,6 +58,9 @@ struct TorchRuntimeOptions {
   std::string aoti_model_name{"model"};
   bool optimize_for_inference{true};
   bool require_warmup{false};
+  bool enable_cuda_graph{false};
+  uint32_t cuda_graph_warmup_iters{3};
+  uint32_t cuda_stream_pool_size{4};
 };
 
 }

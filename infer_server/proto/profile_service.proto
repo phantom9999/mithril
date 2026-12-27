@@ -1,0 +1,92 @@
+syntax = "proto3";
+package inference;
+
+// Interface-level performance and memory profiling service.
+// Supports:
+//   - CPU trace profiling (Chrome Trace / Perfetto JSON + optional PyTorch Kineto CPU)
+//   - GPU trace profiling (PyTorch Kineto CUDA + optional cudaProfilerStart/Stop for Nsight)
+//   - jemalloc heap profiling (active toggle + prof.dump for jeprof leak analysis)
+service ProfileService {
+  rpc StartProfile(StartProfileRequest) returns (StartProfileResponse) {}
+  rpc StopProfile(StopProfileRequest) returns (StopProfileResponse) {}
+  rpc DumpHeapProfile(DumpHeapProfileRequest) returns (DumpHeapProfileResponse) {}
+  rpc GetProfileStatus(GetProfileStatusRequest) returns (GetProfileStatusResponse) {}
+}
+
+enum ProfileTarget {
+  PROFILE_TARGET_CPU = 0;
+  PROFILE_TARGET_GPU = 1;
+  PROFILE_TARGET_CPU_AND_GPU = 2;
+  PROFILE_TARGET_JEMALLOC_HEAP = 3;
+}
+
+message JemallocStats {
+  bool jemalloc_enabled = 1;
+  bool prof_compiled = 2;
+  bool prof_active = 3;
+  uint64 allocated_bytes = 4;
+  uint64 active_bytes = 5;
+  uint64 resident_bytes = 6;
+  uint64 mapped_bytes = 7;
+  uint64 metadata_bytes = 8;
+}
+
+message StartProfileRequest {
+  ProfileTarget target = 1;
+  // Optional output file path (or prefix when multiple files are produced).
+  // Defaults to /tmp/infer_profiles/<session_id>.{json,heap}.
+  string output_path = 2;
+  bool record_shapes = 3;
+  bool profile_memory = 4;
+  bool with_stack = 5;
+  // Safety watchdog auto-stop timeout in seconds (default 60s for CPU/GPU trace).
+  int32 max_duration_sec = 6;
+  // For PROFILE_TARGET_JEMALLOC_HEAP: call prof.reset before activating.
+  bool reset_heap_before_start = 7;
+}
+
+message StartProfileResponse {
+  bool started = 1;
+  string message = 2;
+  string session_id = 3;
+  string output_path = 4;
+}
+
+message StopProfileRequest {
+  ProfileTarget target = 1;
+  // Optional override output file path.
+  string output_path = 2;
+}
+
+message StopProfileResponse {
+  bool stopped = 1;
+  string message = 2;
+  repeated string output_files = 3;
+  int64 duration_ms = 4;
+  uint64 recorded_events = 5;
+  JemallocStats heap_stats = 6;
+}
+
+message DumpHeapProfileRequest {
+  string output_path = 1;
+  bool reset_after_dump = 2;
+}
+
+message DumpHeapProfileResponse {
+  bool dumped = 1;
+  string message = 2;
+  string output_path = 3;
+  JemallocStats heap_stats = 4;
+}
+
+message GetProfileStatusRequest {}
+
+message GetProfileStatusResponse {
+  bool cpu_gpu_profiling = 1;
+  ProfileTarget active_target = 2;
+  string session_id = 3;
+  int64 elapsed_ms = 4;
+  string last_trace_file = 5;
+  string last_heap_file = 6;
+  JemallocStats heap_stats = 7;
+}

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -22,6 +23,8 @@ class BatchServable : public IServable {
 
   bool Init(const std::string& path) override;
   PredictStatus Predict(const std::shared_ptr<PredictContext>& predict_context) override;
+  void PredictAsync(const std::shared_ptr<PredictContext>& predict_context,
+                    std::function<void(PredictStatus)> callback) override;
   PredictStatus PredictWithoutCheck(const std::shared_ptr<PredictContext>& predict_context) override;
   PredictStatus PredictBatch(const std::vector<std::shared_ptr<PredictContext>>& contexts,
                              uint32_t padded_batch_size = 0,
@@ -34,9 +37,10 @@ class BatchServable : public IServable {
   std::string GetBackendName() const override;
 
  private:
-  PredictStatus PredictLargeSplit(const std::shared_ptr<PredictContext>& predict_context,
-                                  size_t total_items,
-                                  size_t max_chunk_size);
+  void PredictLargeSplitAsync(const std::shared_ptr<PredictContext>& predict_context,
+                              size_t total_items,
+                              size_t max_chunk_size,
+                              std::function<void(PredictStatus)> callback);
 
   std::shared_ptr<IServable> servable_;
   std::shared_ptr<SharedBatchScheduler> scheduler_;

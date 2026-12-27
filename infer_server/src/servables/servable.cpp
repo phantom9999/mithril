@@ -8,12 +8,14 @@
 #include "kserve_predict_v2.pb.h"
 #include "model/predict_context.h"
 #include "model_spec.pb.h"
+#include "profile/profiler.h"
 #include "utils/pbtext.h"
 #include "utils/stop_watch.h"
 
 namespace torch::serving {
 
 PredictStatus IServable::Check(const std::shared_ptr<PredictContext>& predict_context) const {
+  ScopedTraceSpan span("feature.Check", "check");
   if (predict_context == nullptr || !predict_context->Check()) {
     LOG(WARNING) << "predict context nullptr";
     return {PredictStatus::NULLPTR, "predict context is null"};
@@ -31,6 +33,14 @@ PredictStatus IServable::Predict(const std::shared_ptr<PredictContext>& predict_
     return status;
   }
   return PredictWithoutCheck(predict_context);
+}
+
+void IServable::PredictAsync(const std::shared_ptr<PredictContext>& predict_context,
+                             std::function<void(PredictStatus)> callback) {
+  auto status = Predict(predict_context);
+  if (callback != nullptr) {
+    callback(std::move(status));
+  }
 }
 
 bool IServable::ReadSpec(const std::string& model_dir, inference::ModelSpec* model_spec) {

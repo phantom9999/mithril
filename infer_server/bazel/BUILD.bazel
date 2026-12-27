@@ -1,0 +1,35 @@
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "string_flag")
+
+string_flag(
+    name = "target_device",
+    build_setting_default = "cpu",
+    values = [
+        "cpu",
+        "gpu",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "device_cpu",
+    flag_values = {":target_device": "cpu"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "device_gpu",
+    flag_values = {":target_device": "gpu"},
+    visibility = ["//visibility:public"],
+)
+
+bool_flag(
+    name = "enable_jemalloc",
+    build_setting_default = True,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "use_jemalloc",
+    flag_values = {":enable_jemalloc": "true"},
+    visibility = ["//visibility:public"],
+)

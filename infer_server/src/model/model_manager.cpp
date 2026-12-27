@@ -131,7 +131,10 @@ bool SameDeploymentTarget(const ModelConfig& a, const ModelConfig& b) {
       a.aoti_model_name() != b.aoti_model_name() ||
       a.disable_optimize_for_inference() != b.disable_optimize_for_inference() ||
       a.require_warmup() != b.require_warmup() ||
-      a.skip_success_file_check() != b.skip_success_file_check()) {
+      a.skip_success_file_check() != b.skip_success_file_check() ||
+      a.enable_cuda_graph() != b.enable_cuda_graph() ||
+      a.cuda_graph_warmup_iters() != b.cuda_graph_warmup_iters() ||
+      a.cuda_stream_pool_size() != b.cuda_stream_pool_size()) {
     return false;
   }
   return google::protobuf::util::MessageDifferencer::Equals(a.policy(), b.policy()) &&
@@ -167,8 +170,23 @@ ModelManager::~ModelManager() {
 std::shared_ptr<ModelLoadPolicy> ModelManager::BuildModelPolicy(const ModelConfig& config) {
   TorchRuntimeOptions runtime_opts;
   runtime_opts.backend = ConvertBackend(config.backend());
-  runtime_opts.use_cuda = (config.device() == DEVICE_CUDA);
-  runtime_opts.device_index = config.device_index();
+  if (server_mode_ == ServerMode::CPU) {
+    runtime_opts.use_cuda = false;
+    runtime_opts.device_index = 0;
+    runtime_opts.enable_cuda_graph = false;
+  } else if (server_mode_ == ServerMode::GPU) {
+    runtime_opts.use_cuda = true;
+    runtime_opts.device_index = config.device_index() > 0 ? config.device_index() : default_gpu_id_;
+    runtime_opts.enable_cuda_graph = config.enable_cuda_graph();
+  } else {
+    runtime_opts.use_cuda = (config.device() == DEVICE_CUDA);
+    runtime_opts.device_index = config.device_index();
+    runtime_opts.enable_cuda_graph = config.enable_cuda_graph() && runtime_opts.use_cuda;
+  }
+  runtime_opts.cuda_graph_warmup_iters =
+      config.cuda_graph_warmup_iters() > 0 ? config.cuda_graph_warmup_iters() : 3;
+  runtime_opts.cuda_stream_pool_size =
+      config.cuda_stream_pool_size() > 0 ? config.cuda_stream_pool_size() : 4;
   runtime_opts.aoti_num_runners = config.aoti_num_runners() > 0 ? config.aoti_num_runners() : 1;
   runtime_opts.aoti_run_single_threaded = config.aoti_run_single_threaded();
   runtime_opts.aoti_model_name = config.aoti_model_name().empty() ? "model" : config.aoti_model_name();
@@ -218,11 +236,15 @@ std::shared_ptr<ModelLoadPolicy> ModelManager::BuildModelPolicy(const ModelConfi
   }
 }
 
-bool ModelManager::Init(const ModelManagerConfig& model_manager_config) {
+bool ModelManager::Init(const ModelManagerConfig& model_manager_config,
+                        ServerMode server_mode,
+                        int32_t default_gpu_id) {
   if (running_.load()) {
     return false;
   }
   config_ = model_manager_config;
+  server_mode_ = server_mode;
+  default_gpu_id_ = default_gpu_id;
 
   // Create batch scheduler if globally enabled or if any model enables batching.
   bool need_scheduler = config_.has_batch_config() && config_.batch_config().enable();

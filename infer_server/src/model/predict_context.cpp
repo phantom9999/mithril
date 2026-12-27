@@ -4,12 +4,52 @@
 #include <absl/time/clock.h>
 
 #include "kserve_predict_v2.pb.h"
+#include "utils/object_pool.h"
 
 namespace torch::serving {
+namespace {
 
-PredictContext::PredictContext(const inference::ModelInferRequest* request, inference::ModelInferResponse* response)
-    : request_(request), response_(response) {
+ObjectPool<PredictContext>& GetContextPool() {
+  static ObjectPool<PredictContext> pool(2048);
+  return pool;
+}
+
+}  // namespace
+
+void TimeState::Reset() {
+  start_us = 0;
+  before_check_us = 0;
+  after_check_us = 0;
+  before_queue_us = 0;
+  after_queue_us = 0;
+  before_pack_us = 0;
+  before_predict_us = 0;
+  before_unpack_us = 0;
+  after_unpack_us = 0;
+}
+
+PredictContext::PredictContext(const inference::ModelInferRequest* request, inference::ModelInferResponse* response) {
+  Init(request, response);
+}
+
+std::shared_ptr<PredictContext> PredictContext::Acquire(const inference::ModelInferRequest* request,
+                                                        inference::ModelInferResponse* response) {
+  auto ctx = GetContextPool().Acquire();
+  ctx->Init(request, response);
+  return ctx;
+}
+
+void PredictContext::Init(const inference::ModelInferRequest* request, inference::ModelInferResponse* response) {
+  request_ = request;
+  response_ = response;
+  time_state_.Reset();
   time_state_.start_us = absl::ToUnixMicros(absl::Now());
+}
+
+void PredictContext::Reset() {
+  request_ = nullptr;
+  response_ = nullptr;
+  time_state_.Reset();
 }
 
 bool PredictContext::Check() const {

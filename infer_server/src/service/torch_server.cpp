@@ -1,5 +1,7 @@
 #include "torch_server.h"
 
+#include <algorithm>
+#include <cctype>
 #include <string>
 
 #include <ATen/Parallel.h>
@@ -12,19 +14,48 @@
 #include <prometheus/exposer.h>
 #include <prometheus/registry.h>
 #include <torch/script.h>
+#include <torch/torch.h>
 
+#include "model/model_define.h"
 #include "model/model_manager.h"
+#include "profile/profiler.h"
 #include "server_config.pb.h"
 #include "service/kserve_impl.h"
 #include "service/metrics.h"
+#include "service/profile_service_impl.h"
+#include "utils/buffer_pool.h"
 #include "utils/pbtext.h"
 
 DEFINE_string(config, "config/server.txt", "Path to server config text proto");
+DEFINE_string(device_mode, "", "Override runtime device mode: auto | cpu | gpu");
+DEFINE_int32(gpu_id, -1, "Override default GPU device index when running in gpu mode");
+DEFINE_string(profile_dir, "/tmp/infer_profiles", "Default output directory for CPU/GPU/jemalloc profiles");
 
 namespace torch::serving {
 namespace {
+
 constexpr int kDefaultMaxGrpcMessageBytes = 64 * 1024 * 1024;  // 64 MB
+
+bool ParseServerModeFlag(const std::string& raw, ServerMode* out) {
+  std::string lower = raw;
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (lower == "cpu") {
+    *out = ServerMode::CPU;
+    return true;
+  }
+  if (lower == "gpu" || lower == "cuda") {
+    *out = ServerMode::GPU;
+    return true;
+  }
+  if (lower == "auto") {
+    *out = ServerMode::AUTO;
+    return true;
+  }
+  return false;
 }
+
+}  // namespace
 
 bool TorchServer::Init() {
   ServerConfig server_config;
@@ -33,9 +64,32 @@ bool TorchServer::Init() {
     return false;
   }
 
-  // Configure global PyTorch runtime settings once before loading any model.
+  ProfileManager::Global().SetDefaultOutputDir(FLAGS_profile_dir);
+
+  // Resolve ServerMode (CLI flag overrides config).
+  ServerMode resolved_mode = ServerMode::AUTO;
+  int32_t default_gpu_id = 0;
   if (server_config.has_torch_runtime_config()) {
     const auto& rt = server_config.torch_runtime_config();
+    switch (rt.server_mode()) {
+      case SERVER_MODE_CPU:
+        resolved_mode = ServerMode::CPU;
+        break;
+      case SERVER_MODE_GPU:
+        resolved_mode = ServerMode::GPU;
+        break;
+      case SERVER_MODE_AUTO:
+      default:
+        resolved_mode = ServerMode::AUTO;
+        break;
+    }
+    if (rt.default_gpu_id() >= 0) {
+      default_gpu_id = rt.default_gpu_id();
+    }
+    if (rt.host_buffer_pool_max_bytes() > 0) {
+      HostBufferPool::Global().ConfigureMaxBytes(static_cast<size_t>(rt.host_buffer_pool_max_bytes()));
+      LOG(INFO) << "HostBufferPool max bytes set to " << rt.host_buffer_pool_max_bytes();
+    }
     if (rt.intra_op_threads() > 0) {
       at::set_num_threads(rt.intra_op_threads());
       LOG(INFO) << "PyTorch intra_op_threads set to " << rt.intra_op_threads();
@@ -45,6 +99,35 @@ bool TorchServer::Init() {
       LOG(INFO) << "PyTorch inter_op_threads set to " << rt.inter_op_threads();
     }
   }
+
+  if (!FLAGS_device_mode.empty()) {
+    if (!ParseServerModeFlag(FLAGS_device_mode, &resolved_mode)) {
+      LOG(ERROR) << "invalid --device_mode value: " << FLAGS_device_mode << " (expected auto|cpu|gpu)";
+      return false;
+    }
+  }
+  if (FLAGS_gpu_id >= 0) {
+    default_gpu_id = FLAGS_gpu_id;
+  }
+
+  if (resolved_mode == ServerMode::GPU) {
+    if (!torch::cuda::is_available()) {
+      LOG(ERROR) << "Server started in GPU mode (--device_mode=gpu / SERVER_MODE_GPU) "
+                    "but CUDA is not available in this environment!";
+      return false;
+    }
+    const int device_count = static_cast<int>(torch::cuda::device_count());
+    if (default_gpu_id < 0 || default_gpu_id >= device_count) {
+      LOG(ERROR) << "Invalid default_gpu_id=" << default_gpu_id
+                 << " (available CUDA devices: " << device_count << ")";
+      return false;
+    }
+    LOG(INFO) << "Running in GPU mode (default cuda:" << default_gpu_id
+              << ", total GPUs=" << device_count << ")";
+  } else {
+    LOG(INFO) << "Running in " << ServerModeToString(resolved_mode) << " mode";
+  }
+
   torch::jit::setGraphExecutorOptimize(true);
 
   auto registry = std::make_shared<prometheus::Registry>();
@@ -69,7 +152,7 @@ bool TorchServer::Init() {
   };
   model_manager_ = std::make_shared<ModelManager>(batch_metrics_cb);
 
-  if (!model_manager_->Init(server_config.model_manager_config())) {
+  if (!model_manager_->Init(server_config.model_manager_config(), resolved_mode, default_gpu_id)) {
     LOG(WARNING) << "model manager init error";
     return false;
   }
@@ -101,8 +184,10 @@ bool TorchServer::Init() {
   builder.SetMaxSendMessageSize(max_send_bytes);
   builder.AddListeningPort(server_address, grpc::InsecureServerCredentials());
 
-  kserve_ = std::make_shared<KServeImpl>(model_manager_, metrics_);
+  kserve_ = std::make_shared<KServeImpl>(model_manager_, metrics_, resolved_mode);
+  profile_service_ = std::make_shared<ProfileServiceImpl>(&ProfileManager::Global());
   builder.RegisterService(kserve_.get());
+  builder.RegisterService(profile_service_.get());
 
   grpc_server_ = builder.BuildAndStart();
   if (grpc_server_ == nullptr) {
@@ -112,7 +197,10 @@ bool TorchServer::Init() {
   }
 
   LOG(INFO) << "Server listening on " << server_address
-            << " (max_recv=" << max_recv_bytes << ", max_send=" << max_send_bytes << ")";
+            << " (mode=" << ServerModeToString(resolved_mode)
+            << ", max_recv=" << max_recv_bytes
+            << ", max_send=" << max_send_bytes
+            << ", profile_dir=" << FLAGS_profile_dir << ")";
   return true;
 }
 
@@ -128,6 +216,8 @@ void TorchServer::Shutdown() {
   if (model_manager_ != nullptr) {
     model_manager_->Stop();
   }
+  ProfileManager::Global().Shutdown();
+  HostBufferPool::Global().Clear();
 }
 
 void TorchServer::WaitUntilStop() {
@@ -137,6 +227,7 @@ void TorchServer::WaitUntilStop() {
   if (model_manager_ != nullptr) {
     model_manager_->Stop();
   }
+  ProfileManager::Global().Shutdown();
 }
 
 }

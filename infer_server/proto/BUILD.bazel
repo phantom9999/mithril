@@ -1,0 +1,113 @@
+load("@grpc//bazel:cc_grpc_library.bzl", "cc_grpc_library")
+load("@protobuf//bazel:cc_proto_library.bzl", "cc_proto_library")
+load("@protobuf//bazel:proto_library.bzl", "proto_library")
+
+proto_library(
+    name = "data_type_proto",
+    srcs = ["data_type.proto"],
+    strip_import_prefix = "/proto",
+    visibility = ["//visibility:public"],
+)
+
+cc_proto_library(
+    name = "data_type_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":data_type_proto"],
+)
+
+proto_library(
+    name = "batch_config_proto",
+    srcs = ["batch_config.proto"],
+    strip_import_prefix = "/proto",
+    visibility = ["//visibility:public"],
+)
+
+cc_proto_library(
+    name = "batch_config_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":batch_config_proto"],
+)
+
+proto_library(
+    name = "model_spec_proto",
+    srcs = ["model_spec.proto"],
+    strip_import_prefix = "/proto",
+    visibility = ["//visibility:public"],
+    deps = [":data_type_proto"],
+)
+
+cc_proto_library(
+    name = "model_spec_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":model_spec_proto"],
+)
+
+proto_library(
+    name = "mock_proto",
+    srcs = ["mock.proto"],
+    strip_import_prefix = "/proto",
+    visibility = ["//visibility:public"],
+)
+
+cc_proto_library(
+    name = "mock_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":mock_proto"],
+)
+
+proto_library(
+    name = "server_config_proto",
+    srcs = ["server_config.proto"],
+    strip_import_prefix = "/proto",
+    visibility = ["//visibility:public"],
+    deps = [":batch_config_proto"],
+)
+
+cc_proto_library(
+    name = "server_config_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":server_config_proto"],
+)
+
+proto_library(
+    name = "kserve_predict_v2_proto",
+    srcs = ["kserve_predict_v2.proto"],
+    strip_import_prefix = "/proto",
+    visibility = ["//visibility:public"],
+    deps = [":data_type_proto"],
+)
+
+cc_proto_library(
+    name = "kserve_predict_v2_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":kserve_predict_v2_proto"],
+)
+
+cc_grpc_library(
+    name = "kserve_predict_v2_cc_grpc",
+    srcs = [":kserve_predict_v2_proto"],
+    grpc_only = True,
+    visibility = ["//visibility:public"],
+    deps = [":kserve_predict_v2_cc_proto"],
+)
+
+proto_library(
+    name = "profile_service_proto",
+    srcs = ["profile_service.proto"],
+    strip_import_prefix = "/proto",
+    visibility = ["//visibility:public"],
+)
+
+cc_proto_library(
+    name = "profile_service_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":profile_service_proto"],
+)
+
+cc_grpc_library(
+    name = "profile_service_cc_grpc",
+    srcs = [":profile_service_proto"],
+    grpc_only = True,
+    visibility = ["//visibility:public"],
+    deps = [":profile_service_cc_proto"],
+)

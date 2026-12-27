@@ -10,12 +10,19 @@
 #include "kserve_predict_v2.pb.h"
 #include "model/predict_context.h"
 #include "model_spec.pb.h"
+#include "profile/profiler.h"
 #include "servables/servable.h"
 #include "servables/tensor_utils.h"
+#include "utils/object_pool.h"
 #include "utils/stop_watch.h"
 
 namespace torch::serving {
 namespace {
+
+ObjectPool<BatchTask>& GetBatchTaskPool() {
+  static ObjectPool<BatchTask> pool(4096);
+  return pool;
+}
 
 template <typename T>
 void AppendRepeated(const google::protobuf::RepeatedField<T>& src,
@@ -42,6 +49,19 @@ void CopySliceToRepeated(const google::protobuf::RepeatedField<T>& src,
 }
 
 }  // namespace
+
+BatchTaskPtr BatchTask::Acquire() {
+  return GetBatchTaskPool().Acquire();
+}
+
+void BatchTask::Reset() {
+  context.reset();
+  promise = std::promise<PredictStatus>{};
+  on_complete = nullptr;
+  size = 0;
+  servable.reset();
+  enqueue_unix_us = 0;
+}
 
 BatchQueueOptions BatchQueueOptions::FromConfig(const BatchConfig& config, const std::string& model_name) {
   BatchQueueOptions opts;
@@ -404,9 +424,17 @@ void ServableQueue::AbortAll(const PredictStatus& status) {
   for (auto& group : pending) {
     for (auto& task : group->task_list) {
       if (task != nullptr) {
-        try {
-          task->promise.set_value(status);
-        } catch (...) {
+        if (task->on_complete) {
+          auto cb = std::move(task->on_complete);
+          try {
+            cb(status);
+          } catch (...) {
+          }
+        } else {
+          try {
+            task->promise.set_value(status);
+          } catch (...) {
+          }
         }
       }
     }
@@ -559,6 +587,7 @@ void SharedBatchScheduler::WorkerLoop() {
     if (servable == nullptr) {
       status = {PredictStatus::NULLPTR, "servable is null in batch worker"};
     } else {
+      ScopedTraceSpan span("batch.Execute", "batch");
       try {
         status = servable->PredictBatch(contexts, padded_batch_size, group_options.pad_variable_length_inputs);
       } catch (const std::exception& e) {
@@ -576,9 +605,17 @@ void SharedBatchScheduler::WorkerLoop() {
     }
 
     for (auto& task : ready_group->task_list) {
-      try {
-        task->promise.set_value(status);
-      } catch (...) {
+      if (task->on_complete) {
+        auto cb = std::move(task->on_complete);
+        try {
+          cb(status);
+        } catch (...) {
+        }
+      } else {
+        try {
+          task->promise.set_value(status);
+        } catch (...) {
+        }
       }
     }
   }

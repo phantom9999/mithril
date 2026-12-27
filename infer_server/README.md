@@ -1,14 +1,15 @@
 # infer_server
 
-基于 PyTorch（LibTorch）实现的高性能 C++ 在线推理服务，兼容 KServe Predict V2 gRPC 协议，同时支持 **TorchScript (`.pt`)** 与 **AOTInductor (`.pt2`)** 双后端、TF-Serving 风格的多模型/多版本动态管理以及事件驱动动态 Batching。
+基于 PyTorch（LibTorch）实现的高性能 C++ 在线推理服务，兼容 KServe Predict V2 gRPC 协议，同时支持 **TorchScript (`.pt`)** 与 **AOTInductor (`.pt2`)** 双后端、**CPU/GPU 双运行模式**、TF-Serving 风格的多模型/多版本动态管理、事件驱动异步动态 Batching、CUDA Graph / Stream 池、对象/内存池、jemalloc 堆内存分析以及接口级 CPU/GPU Profile 抓取。
 
 ## 架构与请求链路
 
 ```text
-gRPC Client (KServe Predict V2)
+gRPC Client (KServe Predict V2 / ProfileService)
     │
     ▼
-[1] KServeImpl (src/service/kserve_impl.cpp, kserve_infer.cpp)
+[1] KServeImpl — gRPC CallbackService (src/service/kserve_impl.cpp, kserve_infer.cpp)
+    │  • 非阻塞 ServerUnaryReactor，Batch/推理期间释放 gRPC 工作线程
     │  • Prometheus 服务/模型延迟统计与请求计数
     │  • 按 model_version / version_label / 默认最新版本路由
     │  • 支持 RepositoryModelLoad / RepositoryModelUnload 动态控制
@@ -16,6 +17,7 @@ gRPC Client (KServe Predict V2)
 [2] ModelManager (src/model/model_manager.cpp, servable_model.cpp)
     │  • Latest / All / Specific 版本策略（Load-before-Unload 零停机切换）
     │  • model_config_file 热更新 + model_repository_path 按需加载
+    │  • CPU / GPU / AUTO 模式统一控制
     │  • 生命周期状态机：START -> LOADING -> AVAILABLE -> UNLOADING -> END / DISABLED
     ▼
 [3] FeatureChecker (预编译 CompiledModelSpec，热路径零堆分配校验)
@@ -23,72 +25,93 @@ gRPC Client (KServe Predict V2)
     ▼
 [4] BatchServable + SharedBatchScheduler (可选，src/batch/)
     │  • condition_variable + steady_clock 微秒级调度（无忙等轮询）
+    │  • 池化 BatchTask + on_complete 异步回调（零 promise/future 阻塞）
     │  • max_enqueued_batches 背压（返回 RESOURCE_EXHAUSTED）
-    │  • allowed_batch_sizes 对齐补齐、变长输入 padding、超大请求切片并发
+    │  • allowed_batch_sizes 对齐补齐、变长输入 padding、超大请求异步切片并发
     ▼
-[5] TensorUtils (src/servables/tensor_utils.cpp)
-    │  • 单请求 CPU 零拷贝 from_blob；多请求每特征单次连续分配 + memcpy
-    │  • CUDA 下使用 pinned memory + non_blocking 异步拷贝
+[5] TensorUtils + HostBufferPool (src/servables/tensor_utils.cpp, src/utils/buffer_pool.cpp)
+    │  • 单请求 CPU 零拷贝 from_blob；多请求从 2^k 分桶 HostBufferPool 分配 + memcpy
+    │  • CUDA 下使用 pinned memory 池 + non_blocking 异步拷贝
     ▼
 [6] 推理后端 (src/servables/)
     ├── TorchServable (model.pt)：eval() + optimize_for_inference() + c10::InferenceMode
-    └── AotiServable  (model.pt2)：AOTIModelPackageLoader（多 runner + 可选 CUDA stream）
+    ├── AotiServable  (model.pt2)：AOTIModelPackageLoader（多 runner + 可选 CUDA stream）
+    └── CudaStreamPool + CudaGraphCache：按 (dtype, shape) 签名捕获与复用 CUDA Graph
 ```
 
 ## 核心能力
 
 - **双 PyTorch 推理后端**
   - **TorchScript (`TORCH_BACKEND_TORCHSCRIPT`, `model.pt`)**：自动识别 `Dict[str, Tensor]` 与位置参数 `Tensor` 输入格式（也可在 `feature.txt` 中显式指定 `input_format`）；支持 `Dict` / `Tensor` / `Tuple` / `TensorList` 输出；加载期执行 `eval()` 与 `torch::jit::optimize_for_inference()`（可通过 `disable_optimize_for_inference` 关闭）。
-  - **AOTInductor (`TORCH_BACKEND_AOTI`, `model.pt2`)**：基于 `torch::inductor::AOTIModelPackageLoader`（需 LibTorch >= 2.6，CMake 自动探测 `ENABLE_AOTI`），支持 `aoti_num_runners` 多 runner 并发、`aoti_run_single_threaded`、`aoti_model_name`，CUDA 编译环境下自动传递当前 `cudaStream_t`。
+  - **AOTInductor (`TORCH_BACKEND_AOTI`, `model.pt2`)**：基于 `torch::inductor::AOTIModelPackageLoader`（需 LibTorch >= 2.6，CMake 自动探测 `ENABLE_AOTI`），支持 `aoti_num_runners` 多 runner 并发、`aoti_run_single_threaded`、`aoti_model_name`，CUDA 环境下自动传递池化 `cudaStream_t`。
   - **自动探测 (`TORCH_BACKEND_AUTO`)**：优先加载 `model.pt2`，否则回退到 `model.pt`。
   - **数据类型支持**：`DT_BOOL`、`DT_INT32`、`DT_UINT32`、`DT_INT64`、`DT_UINT64`、`DT_FLOAT`、`DT_DOUBLE`，以及通过 `raw_input_contents` / `raw_output_contents` 传输的 `DT_FP16` / `DT_BF16`。
+- **CPU / GPU 双模式与双镜像/双脚本编译**
+  - 支持 `--device_mode=auto|cpu|gpu` 与 `torch_runtime_config.server_mode`（`SERVER_MODE_AUTO` / `SERVER_MODE_CPU` / `SERVER_MODE_GPU`）及 `--gpu_id`。
+  - `CPU` 模式强制关闭 CUDA 与 CUDA Graph；`GPU` 模式启动期强校验 CUDA 可用性与卡号合法性。
+  - 提供独立构建脚本 [`scripts/build_cpu.sh`](scripts/build_cpu.sh) / [`scripts/build_gpu.sh`](scripts/build_gpu.sh)（支持 CMake 与 `--bazel`），以及独立镜像 [`docker/cpu.Dockerfile`](docker/cpu.Dockerfile) / [`docker/gpu.Dockerfile`](docker/gpu.Dockerfile)（Ubuntu 24.04，内置 gRPC 1.51+、jemalloc 5.3.0 `--enable-prof`、`jeprof` 与 LibTorch 2.6.0）。
 - **TF-Serving 风格多模型 / 多版本动态管理（无多平台抽象）**
   - **版本策略**：`Latest(num_versions)`、`All`、`Specific`，统一采用 **Load-before-Unload**（先加载新版本成功，再卸载淘汰/删除版本）。
-  - **版本标签 (`version_labels`)**：支持在配置中为指定版本号绑定标签（优先级高于 `feature.txt` 中的 `label`），变更时可热更新路由而无需重载模型权重。
-  - **配置热更新 (`model_config_file`)**：后台定时轮询 `ModelConfigList` 文件变化（`config_poll_interval_sec`），自动新增模型、卸载移除模型、热更新标签或重建变更模型。
+  - **版本标签 (`version_labels`)**：配置中为指定版本号绑定标签（优先级高于 `feature.txt` 中的 `label`），可热更新路由而无需重载模型权重。
+  - **配置热更新 (`model_config_file`)**：后台定时轮询 `ModelConfigList` 变化，自动增删模型、热更新标签或重建变更模型。
   - **模型仓库动态加载/卸载**：通过 `RepositoryModelLoad` / `RepositoryModelUnload` RPC 从 `model_repository_path` 按需注册加载或卸载释放内存。
   - **生命周期与失败重试**：维护 `START -> LOADING -> AVAILABLE -> UNLOADING -> END / DISABLED` 状态；失败版本达到 `max_load_retries` 后暂停重试，磁盘文件 `mtime` 变更后自动恢复重试。
   - **并行加载**：支持 `num_load_threads` 并行扫描与加载多模型，加快冷启动。
-- **事件驱动动态 Batching**
-  - 基于 `std::condition_variable` + `std::chrono::steady_clock` 的事件驱动微秒级调度（无 `sleep` 轮询）。
+- **事件驱动异步动态 Batching & 性能优化**
+  - **gRPC Async Callback API**：`KServeImpl` 基于 `GRPCInferenceService::CallbackService` 与 `ServerUnaryReactor`，请求在 Batch 等待与推理期间不阻塞 gRPC 线程。
   - **Zero-protobuf-merge**：直接在 Tensor 层完成批量合并与结果切片，避免中间 Protobuf 二次拷贝。
-  - 支持 `max_batch_size`、`batch_timeout_micros`、`max_enqueued_batches` 背压保护（队列满直接返回 gRPC `RESOURCE_EXHAUSTED`）。
-  - 支持 `allowed_batch_sizes` 档位补齐、`pad_variable_length_inputs` 变长特征补齐、`enable_large_batch_splitting` 超大请求按 `max_batch_size` 分片并发执行并自动拼接回包。
-  - 支持全局 `BatchConfig` 及模型级 `ModelConfig.batch_config` 独立覆盖。
-- **性能优化与工程健壮性**
-  - 预编译 `CompiledModelSpec` + 栈位图 `uint64_t seen_mask` 校验输入（支持 `> 64` 特征回退），消除热路径集合构造与堆分配。
-  - 支持 `raw_input_contents` / `raw_output_contents`（请求含 `raw_input_contents` 或 `parameters["raw_output"].bool_param = true` 时返回原始字节，降低 Protobuf repeated 字段序列化开销）。
-  - 启动期统一配置 PyTorch `intra_op_threads` / `inter_op_threads` 与 `setGraphExecutorOptimize(true)`，推理路径仅保留 `c10::InferenceMode`。
-  - 逐请求调试日志降为 `VLOG(1)`，避免高 QPS 日志 I/O 阻塞；`SIGINT`/`SIGTERM` 通过 `sig_atomic_t` + 监听线程触发优雅停机。
+  - **CUDA Stream 池 + CUDA Graph 缓存**：每个模型支持配置 `cuda_stream_pool_size` 与 `enable_cuda_graph` / `cuda_graph_warmup_iters`，配合 `allowed_batch_sizes` 固定档位捕获复用 CUDA Graph，失败自动回退 eager stream。
+  - **jemalloc + 对象池 + Host Buffer 池**：
+    - `ObjectPool<PredictContext>`、`ObjectPool<BatchTask>` 复用请求上下文与任务对象。
+    - `HostBufferPool`（4 KB ~ 64 MB 2^k 分桶，可配置 `host_buffer_pool_max_bytes`）复用 64B 对齐 CPU 内存或 CUDA pinned memory。
+    - 集成 **jemalloc 5.3.0**（`ENABLE_JEMALLOC`），支持在线堆内存统计、动态启停采样与 `prof.dump` 泄漏分析。
+  - **预编译校验 & 原始字节传输**：`CompiledModelSpec` + 栈位图 `uint64_t seen_mask` 零堆分配校验；支持 `raw_input_contents` / `raw_output_contents`（含 `DT_FP16` / `DT_BF16`）。
+  - **优雅停机与低开销日志**：逐请求调试日志降为 `VLOG(1)`；`SIGINT`/`SIGTERM` 通过 `sig_atomic_t` + 监听线程触发优雅停机并释放池与 Profiler 资源。
+- **接口级 Profile 抓取（CPU / GPU / jemalloc Heap）**
+  - 提供独立 gRPC 服务 `inference.ProfileService`（与推理服务同端口，支持 Reflection）。
+  - 支持 `PROFILE_TARGET_CPU`、`PROFILE_TARGET_GPU`、`PROFILE_TARGET_CPU_AND_GPU`、`PROFILE_TARGET_JEMALLOC_HEAP`。
+  - **CPU/GPU Trace**：同时采集服务级端到端 Span（`grpc.ModelInfer`、`feature.Check`、`batch.Execute`、`tensor.Pack`、`tensor.Unpack`、`torchscript.Forward`、`aoti.Run`、`cuda_graph.Replay`）导出 Chrome Trace JSON（可直接用 `chrome://tracing` 或 `https://ui.perfetto.dev` 打开），并在编译 `ENABLE_KINETO` 时在专用持久化线程上同步抓取 PyTorch Kineto CPU/CUDA kernel trace；GPU 模式下额外触发 `cudaProfilerStart()` / `cudaProfilerStop()`（可配合 Nsight Systems）。
+  - **Safety Watchdog**：默认 `max_duration_sec=60`，防止调用方忘记调 `StopProfile` 导致持续开销或 OOM。
+  - **jemalloc Heap Profile**：支持在线开启/重置采样、随时 `DumpHeapProfile` 与停采，结合 `jeprof` 定位 C++ 内存泄漏。
 
 ## Protobuf 与 gRPC 接口
 
 ### Schema 定义
 
 - [`proto/kserve_predict_v2.proto`](proto/kserve_predict_v2.proto)：KServe Predict V2 gRPC 服务接口。
-- [`proto/server_config.proto`](proto/server_config.proto)：`ServerConfig`、`ModelManagerConfig`、`ModelConfigList`、`ModelConfig`、`ServableVersionPolicy`、`TorchRuntimeConfig`、`GrpcConfig`、`MetricsConfig` 配置 Schema。
+- [`proto/profile_service.proto`](proto/profile_service.proto)：接口级 CPU/GPU Trace 与 jemalloc Heap Profile 服务。
+- [`proto/server_config.proto`](proto/server_config.proto)：`ServerConfig`、`ModelManagerConfig`、`ModelConfigList`、`ModelConfig`、`ServerMode`、`ServableVersionPolicy`、`TorchRuntimeConfig`、`GrpcConfig`、`MetricsConfig` 配置 Schema。
 - [`proto/batch_config.proto`](proto/batch_config.proto)：`BatchConfig` 动态批处理配置。
 - [`proto/model_spec.proto`](proto/model_spec.proto)：`ModelSpec`、`FeatureSpec`、`InputFormat`（对应模型目录下的 `feature.txt`）。
 - [`proto/data_type.proto`](proto/data_type.proto)：张量数据类型枚举（含 `DT_FP16`、`DT_BF16`）。
 
-### gRPC RPC 列表（`inference.GRPCInferenceService`）
+### gRPC RPC 列表
+
+#### `inference.GRPCInferenceService`
 
 | RPC | 说明 |
 | --- | --- |
 | `ServerLive` | 服务存活检查 |
 | `ServerReady` | 服务就绪检查（`ModelManager` 已初始化运行） |
 | `ModelReady` | 指定模型（及可选 `version`）是否就绪 |
-| `ServerMetadata` | 返回服务名、Git 版本及支持的扩展（`torchscript`、`aoti`、`dynamic_batching`、`model_repository_control`） |
+| `ServerMetadata` | 返回服务名、Git 版本及支持的扩展（`torchscript`、`aoti`、`cuda`、`cuda_graph`、`jemalloc`、`kineto_profiler`、`mode_cpu/gpu/auto`、`async_callback_grpc`、`dynamic_batching`、`model_repository_control`、`profile_service`） |
 | `ModelMetadata` | 返回模型平台（`pytorch_torchscript` / `pytorch_aoti`）、已加载版本列表、输入/输出张量元信息 |
-| `ModelInfer` | 执行推理，支持 `model_version` / `version_label` / 默认最新版本选择，支持 typed contents 与 raw bytes |
+| `ModelInfer` | 异步回调式执行推理，支持 `model_version` / `version_label` / 默认最新版本选择，支持 typed contents 与 raw bytes |
 | `RepositoryModelLoad` | 动态加载/重新扫描指定模型（未注册且配置了 `model_repository_path` 时自动注册加载） |
 | `RepositoryModelUnload` | 动态卸载指定模型并释放资源 |
 
-错误码映射：输入/特征/形状错误返回 `INVALID_ARGUMENT`，模型或版本不存在返回 `NOT_FOUND`，batch 队列满返回 `RESOURCE_EXHAUSTED`，未启用后端（如未编译 `ENABLE_AOTI`）返回 `UNIMPLEMENTED`，其余内部错误返回 `INTERNAL`。
+#### `inference.ProfileService`
+
+| RPC | 说明 |
+| --- | --- |
+| `StartProfile` | 开始抓取指定 `target`（`PROFILE_TARGET_CPU` / `PROFILE_TARGET_GPU` / `PROFILE_TARGET_CPU_AND_GPU` / `PROFILE_TARGET_JEMALLOC_HEAP`） |
+| `StopProfile` | 结束抓取并输出 Chrome Trace JSON / Kineto Trace / `.heap` 文件，返回耗时、事件数与 jemalloc 统计 |
+| `DumpHeapProfile` | 不中断采样直接 dump 一份 jemalloc `.heap` 文件（可选 `reset_after_dump`） |
+| `GetProfileStatus` | 查询当前是否正在抓取、已耗时、最近输出文件路径与实时 jemalloc 内存统计 |
+
+错误码映射：输入/特征/形状错误返回 `INVALID_ARGUMENT`，模型或版本不存在返回 `NOT_FOUND`，batch 队列满返回 `RESOURCE_EXHAUSTED`，未启用后端返回 `UNIMPLEMENTED`，Profile 状态冲突/未启用返回 `FAILED_PRECONDITION`，其余内部错误返回 `INTERNAL`。
 
 ## 模型目录结构、描述与导出
-
-### 模型目录结构
 
 ```text
 <model_repository>/<model_name>/
@@ -101,59 +124,130 @@ gRPC Client (KServe Predict V2)
     └── warmup.bin             # 可选预热请求（二进制 Protobuf，可配置 require_warmup）
 ```
 
-### `feature.txt` 示例
-
-```text
-feature_specs {
-  name: "img"
-  shape: 1
-  shape: 28
-  shape: 28
-  dtype: DT_FLOAT
-}
-output_specs {
-  name: "result"
-  shape: 10
-  dtype: DT_FLOAT
-}
-# label: "stable"                       # 可选默认标签（会被 ModelConfig.version_labels 覆盖）
-input_format: INPUT_FORMAT_TENSOR_LIST  # 可选：AUTO / DICT / TENSOR_LIST
-```
-
-- `feature_specs.shape` 描述单条样本形状（不含 batch 维），变长维度可填 `-1`。
-- `output_specs` 对位置参数输出的 AOTI 模型及 `ModelMetadata` 响应尤为有用；缺省时自动命名为 `output_0`、`output_1`...
-
-### 导出 TorchScript & AOTI 模型
+### 导出模型与生成预热文件
 
 ```bash
 # 同时导出 TorchScript (model.pt) 与动态 batch AOTInductor (model.pt2)
 python3 example/export_aoti.py --out-dir data/export --format both --device cpu --max-batch 64
 
-# 仅导出 AOTI
-python3 example/export_aoti.py --out-dir data/model_aoti/20260101 --format aoti --device cpu --max-batch 64
+# 生成预热文件 warmup.bin
+./build_cpu/build_warmup --input=example/request_2.json --output=data/model_1/20220101/warmup.bin
 ```
 
-### 生成预热文件 `warmup.bin`
+## 构建、镜像与运行
+
+### 方式一：使用编译脚本分别编译 CPU / GPU 目标
+
+依赖：CMake >= 3.18、Ubuntu 24.04（gRPC >= 1.51 稳定提供 `CallbackService`）、LibTorch 2.6+、Protobuf、Boost、glog、gflags、Abseil、prometheus-cpp、jemalloc（建议 `--enable-prof` 编译，缺省时自动降级关闭）。
 
 ```bash
-./build/build_warmup --input=example/request_2.json --output=data/model_1/20220101/warmup.bin
+# 编译 CPU 目标并运行单元测试（产物在 build_cpu/）
+./scripts/build_cpu.sh --torch-root /opt/libtorch --build-type Release --test
+
+# 编译 GPU 目标并运行单元测试（产物在 build_gpu/，需 CUDA LibTorch 与 CUDA Toolkit）
+./scripts/build_gpu.sh --torch-root /opt/libtorch_cu126 --build-type Release --test
 ```
 
-## 配置与热更新说明
+### 方式二：Bazel（Bzlmod）构建与测试
 
-- [`config/server.txt`](config/server.txt)：主配置文件（TextFormat `ServerConfig`），包含：
-  - `grpc_port` / `grpc_config`：监听端口及最大收发消息字节数（默认 64 MB）。
-  - `torch_runtime_config`：`intra_op_threads`、`inter_op_threads`。
-  - `metrics_config`：Prometheus 开关、端口、滑动窗口（秒）与分位数配置。
-  - `model_manager_config`：
-    - `poll_interval_sec`：模型目录版本扫描间隔。
-    - `model_config_file` / `config_poll_interval_sec`：外置 `ModelConfigList` 配置文件路径与热更新轮询间隔。
-    - `model_repository_path`：`RepositoryModelLoad` 自动发现模型的根目录。
-    - `num_load_threads` / `max_load_retries`：并行加载线程数与失败重试上限。
-    - `batch_config`：全局动态 Batching 默认配置。
-    - `model_configs`：模型列表（支持 `backend`、`device`、`device_index`、`policy`、`version_labels`、`use_batch`、`batch_config`、`aoti_num_runners`、`aoti_run_single_threaded`、`aoti_model_name`、`disable_optimize_for_inference`、`require_warmup`、`skip_success_file_check`）。
-- [`config/models.config`](config/models.config)：热更新 `ModelConfigList` 示例。在 `server.txt` 的 `model_manager_config` 中添加 `model_config_file: "config/models.config"` 即可启用配置文件热更新。
+项目提供完整的 Bzlmod 配置（[`MODULE.bazel`](MODULE.bazel)、[`.bazelrc`](.bazelrc)、[`bazel/`](bazel/)），Protobuf / gRPC / Abseil / glog / gflags / prometheus-cpp / Boost 由 BCR 自动拉取，宿主安装的 LibTorch / CUDA / jemalloc 通过环境变量 `TORCH_ROOT`（或 `Torch_ROOT`）、`CUDA_HOME`、`JEMALLOC_ROOT` 注入（自动检测 `ENABLE_AOTI` / `ENABLE_KINETO` / `ENABLE_CUDA` / `ENABLE_JEMALLOC`）。
+
+```bash
+# 直接使用 bazel 命令
+TORCH_ROOT=/opt/libtorch bazel build --config=cpu --config=release //:torch_server //:build_warmup
+TORCH_ROOT=/opt/libtorch bazel test --config=cpu //tests:test_batch_scheduler //tests:test_pools_and_profiler
+
+TORCH_ROOT=/opt/libtorch_cu126 CUDA_HOME=/usr/local/cuda bazel build --config=gpu --config=release //:torch_server
+
+# 关闭 jemalloc 构建
+bazel build --config=cpu --config=no_jemalloc //:torch_server
+
+# 或复用脚本的 --bazel 参数
+./scripts/build_cpu.sh --bazel --torch-root /opt/libtorch --test
+./scripts/build_gpu.sh --bazel --torch-root /opt/libtorch_cu126 --cuda-home /usr/local/cuda --test
+```
+
+### 方式三：构建 CPU / GPU 两个 Docker 镜像
+
+```bash
+# CPU 镜像（Ubuntu 24.04 + jemalloc 5.3.0 + LibTorch 2.6.0 CPU）
+docker build -f docker/cpu.Dockerfile -t infer_server:cpu .
+docker run --rm -p 8080:8080 -p 9090:9090 -v /tmp/infer_profiles:/tmp/infer_profiles infer_server:cpu
+
+# GPU 镜像（CUDA 12.6.3 cuDNN Ubuntu 24.04 + jemalloc 5.3.0 + LibTorch 2.6.0 cu126）
+docker build -f docker/gpu.Dockerfile -t infer_server:gpu .
+docker run --rm --gpus all -p 8080:8080 -p 9090:9090 -v /tmp/infer_profiles:/tmp/infer_profiles infer_server:gpu
+```
+
+### 配置文件
+
+- [`config/server.txt`](config/server.txt)：CPU 模式主配置（`server_mode: SERVER_MODE_CPU`、`host_buffer_pool_max_bytes`）。
+- [`config/server_gpu.txt`](config/server_gpu.txt)：GPU 模式主配置（`server_mode: SERVER_MODE_GPU`、`enable_cuda_graph: true`、`cuda_graph_warmup_iters`、`cuda_stream_pool_size`、`allowed_batch_sizes`）。
+- [`config/models.config`](config/models.config)：热更新 `ModelConfigList` 示例。
 - [`config/server.flags`](config/server.flags)：默认启动参数（`--config`、`--alsologtostderr`）。
+
+运行期可通过 CLI 覆盖：
+
+```bash
+./build_cpu/torch_server --config=config/server.txt --device_mode=cpu --profile_dir=/tmp/infer_profiles
+./build_gpu/torch_server --config=config/server_gpu.txt --device_mode=gpu --gpu_id=0 --profile_dir=/tmp/infer_profiles
+```
+
+## Profile 抓取与内存泄漏分析指南
+
+### 1. CPU / GPU 接口级性能 Profile
+
+```bash
+# 开始抓取（支持 PROFILE_TARGET_CPU / PROFILE_TARGET_GPU / PROFILE_TARGET_CPU_AND_GPU）
+grpcurl -plaintext -d '{
+  "target": "PROFILE_TARGET_CPU_AND_GPU",
+  "record_shapes": true,
+  "profile_memory": true,
+  "max_duration_sec": 30
+}' 127.0.0.1:8080 inference.ProfileService/StartProfile
+
+# 压测期间结束后停止抓取（导出服务 Span JSON 与 *_kineto.json）
+grpcurl -plaintext -d '{
+  "target": "PROFILE_TARGET_CPU_AND_GPU"
+}' 127.0.0.1:8080 inference.ProfileService/StopProfile
+```
+
+将输出的 `.json` 与 `*_kineto.json` 文件拖入 Chrome `chrome://tracing` 或 [ui.perfetto.dev](https://ui.perfetto.dev) 即可查看完整的 RPC、特征校验、Batch 排队/执行、Tensor 打包/解包与 GPU Kernel 时间轴。
+
+### 2. jemalloc 堆内存 Profile（定位内存泄漏）
+
+启动服务时设置环境变量（Docker 镜像已默认配置，采样开销极低）：
+
+```bash
+export MALLOC_CONF="prof:true,prof_active:false,lg_prof_sample:19"
+```
+
+动态开启、抓取并生成差异火焰图/SVG：
+
+```bash
+# 开启采样（重置旧采样点）
+grpcurl -plaintext -d '{
+  "target": "PROFILE_TARGET_JEMALLOC_HEAP",
+  "reset_heap_before_start": true
+}' 127.0.0.1:8080 inference.ProfileService/StartProfile
+
+# 抓基线快照
+grpcurl -plaintext -d '{"output_path": "/tmp/infer_profiles/base.heap"}' \
+  127.0.0.1:8080 inference.ProfileService/DumpHeapProfile
+
+# 运行一段时间/压测后停止并抓终态快照
+grpcurl -plaintext -d '{
+  "target": "PROFILE_TARGET_JEMALLOC_HEAP",
+  "output_path": "/tmp/infer_profiles/leak.heap"
+}' 127.0.0.1:8080 inference.ProfileService/StopProfile
+
+# 查看实时内存状态
+grpcurl -plaintext 127.0.0.1:8080 inference.ProfileService/GetProfileStatus
+
+# 使用 jeprof 对比两次快照定位增量泄漏
+jeprof --show_bytes --svg --base=/tmp/infer_profiles/base.heap \
+  ./build_cpu/torch_server /tmp/infer_profiles/leak.heap > /tmp/infer_profiles/leak_diff.svg
+```
 
 ## 监控指标（Prometheus）
 
@@ -167,69 +261,39 @@ python3 example/export_aoti.py --out-dir data/model_aoti/20260101 --format aoti 
 | `model_batch_size` | Summary | `model` | 实际执行批次大小 |
 | `model_queue_wait_us` | Summary | `model` | Batch 队列平均等待耗时（微秒） |
 
-## 构建、测试与运行
-
-### 方式一：CMake 构建
-
-依赖：CMake >= 3.18、LibTorch（2.6+ 自动开启 `ENABLE_AOTI`）、Protobuf、gRPC、Boost（`filesystem` / `unit_test_framework`）、glog、gflags、Abseil、prometheus-cpp；检测到 CUDA 与 `TORCH_CUDA_LIBRARIES` 时自动开启 `ENABLE_CUDA`。
-
-```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DTorch_ROOT=/opt/libtorch
-cmake --build build -j$(nproc)
-
-# 运行单元测试（test_batch_scheduler / test_model_mananger / test_servable / test_merge / test_versions）
-ctest --test-dir build --output-on-failure
-
-# 启动服务（也可使用 --flagfile=config/server.flags）
-./build/torch_server --config=config/server.txt
-```
-
-### 方式二：Docker 构建与运行
-
-[`Dockerfile`](Dockerfile) 基于 Ubuntu 22.04 + LibTorch 2.6.0 CPU（同时支持 TorchScript 与 AOTInductor）：
-
-```bash
-docker build -t infer_server:latest .
-docker run --rm -p 8080:8080 -p 9090:9090 infer_server:latest
-```
-
-### gRPC 快速验证（`grpcurl`）
-
-```bash
-# 健康检查与服务元信息
-grpcurl -plaintext 127.0.0.1:8080 inference.GRPCInferenceService/ServerReady
-grpcurl -plaintext 127.0.0.1:8080 inference.GRPCInferenceService/ServerMetadata
-
-# 查询模型元信息
-grpcurl -plaintext -d '{"name":"MODEL_1"}' 127.0.0.1:8080 inference.GRPCInferenceService/ModelMetadata
-
-# 动态加载 / 卸载模型
-grpcurl -plaintext -d '{"model_name":"MODEL_1"}' 127.0.0.1:8080 inference.GRPCInferenceService/RepositoryModelLoad
-grpcurl -plaintext -d '{"model_name":"MODEL_1"}' 127.0.0.1:8080 inference.GRPCInferenceService/RepositoryModelUnload
-
-# 查看 Prometheus 指标
-curl -s http://127.0.0.1:9090/metrics | grep -E 'model_latency_us|infer_requests_total|model_batch_size'
-```
-
 ## 源码目录结构
 
 ```text
 infer_server/
 ├── CMakeLists.txt
-├── Dockerfile
+├── MODULE.bazel                # Bazel Bzlmod 依赖定义
+├── BUILD.bazel                 # Bazel 顶层别名与 test_suite
+├── .bazelrc                    # Bazel cpu/gpu/release/no_jemalloc 配置
+├── bazel/
+│   ├── BUILD.bazel             # target_device / enable_jemalloc flags
+│   ├── extensions.bzl          # local_deps Bzlmod 扩展
+│   └── local_deps.bzl          # LibTorch / CUDA / jemalloc 仓库规则
+├── docker/
+│   ├── cpu.Dockerfile          # CPU 镜像 (Ubuntu 24.04 + jemalloc + LibTorch 2.6 CPU)
+│   └── gpu.Dockerfile          # GPU 镜像 (CUDA 12.6.3 cuDNN + jemalloc + LibTorch 2.6 cu126)
+├── scripts/
+│   ├── build_cpu.sh            # CPU 编译脚本 (CMake / --bazel)
+│   └── build_gpu.sh            # GPU 编译脚本 (CMake / --bazel)
 ├── config/
-│   ├── server.txt              # 主服务配置
+│   ├── server.txt              # CPU 模式主配置
+│   ├── server_gpu.txt          # GPU 模式主配置 (CUDA Graph + Stream Pool)
 │   ├── models.config           # 热更新模型配置示例
 │   └── server.flags            # 默认启动 flags
-├── proto/                      # KServe V2 / 配置 / Batch / ModelSpec / DataType Proto
+├── proto/                      # KServe V2 / ProfileService / 配置 / Batch / ModelSpec / DataType Proto
 ├── src/
 │   ├── main.cpp                # 入口与 SIGINT/SIGTERM 优雅停机
 │   ├── build_warmup.cpp        # warmup.bin 生成工具
-│   ├── batch/                  # SharedBatchScheduler / BatchServable / BatchFactory
-│   ├── model/                  # ModelManager / ServableModel / 版本策略 / Context / Status
-│   ├── servables/              # TorchServable / AotiServable / TorchFactory / FeatureChecker / TensorUtils
-│   ├── service/                # TorchServer / KServeImpl / Metrics
-│   └── utils/                  # StopWatch / PbText / ItemUtils / LatencyGuard
+│   ├── batch/                  # SharedBatchScheduler / BatchServable / BatchFactory (异步非阻塞)
+│   ├── model/                  # ModelManager / ServableModel / 版本策略 / 池化 PredictContext
+│   ├── profile/                # ServerTraceRecorder / Kineto 线程 / JemallocProfiler / ProfileManager
+│   ├── servables/              # TorchServable / AotiServable / CudaStreamPool / CudaGraphCache / TensorUtils
+│   ├── service/                # TorchServer / KServeImpl (CallbackService) / ProfileServiceImpl / Metrics
+│   └── utils/                  # ObjectPool / HostBufferPool / StopWatch / PbText / ItemUtils / LatencyGuard
 ├── example/
 │   ├── model.py                # 示例模型定义
 │   ├── export_aoti.py          # TorchScript & AOTInductor (.pt2) 导出脚本
@@ -237,6 +301,7 @@ infer_server/
 └── tests/
     ├── test_batch_scheduler.cpp
     ├── test_model_mananger.cpp
+    ├── test_pools_and_profiler.cpp
     ├── test_servable.cpp
     ├── test_merge.cpp
     ├── test_versions.cpp

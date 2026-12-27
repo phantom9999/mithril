@@ -1,0 +1,20 @@
+common --enable_bzlmod
+
+build --cxxopt=-std=c++17
+build --host_cxxopt=-std=c++17
+
+# Device configurations
+build:cpu --//bazel:target_device=cpu
+build:gpu --//bazel:target_device=gpu
+
+# Optimization & optional dependency toggles
+build:release -c opt
+build:no_jemalloc --//bazel:enable_jemalloc=false
+
+# Forward local dependency paths into Bazel repository rules when set
+build --action_env=TORCH_ROOT
+build --action_env=Torch_ROOT
+build --action_env=CUDA_HOME
+build --action_env=JEMALLOC_ROOT
+
+test --test_output=errors

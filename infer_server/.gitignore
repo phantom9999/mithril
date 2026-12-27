@@ -1,5 +1,8 @@
-
-example/venv
-example/model-example.pt
-
-
+cmake-build-debug
+build/
+build_cpu/
+build_gpu/
+bazel-*
+data/
+example/__pycache__/
+*.pyc

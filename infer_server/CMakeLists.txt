@@ -11,6 +11,12 @@ endif()
 
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 
+# Target device selection: AUTO | CPU | GPU
+set(INFER_TARGET_DEVICE "AUTO" CACHE STRING "Target device mode: AUTO, CPU, or GPU")
+string(TOUPPER "${INFER_TARGET_DEVICE}" INFER_TARGET_DEVICE_UPPER)
+
+option(ENABLE_JEMALLOC "Link jemalloc and enable heap profiling" ON)
+
 # Resolve Torch_ROOT from -DTorch_ROOT=..., environment variable, or fallback.
 if(NOT DEFINED Torch_ROOT AND DEFINED ENV{Torch_ROOT})
   set(Torch_ROOT "$ENV{Torch_ROOT}")
@@ -42,15 +48,55 @@ else()
   option(ENABLE_AOTI "Enable PyTorch AOTInductor (.pt2) backend" OFF)
 endif()
 
-# Detect optional CUDA support from LibTorch.
-find_package(CUDAToolkit QUIET)
-if(CUDAToolkit_FOUND AND TORCH_CUDA_LIBRARIES)
-  message(STATUS "CUDA detected; enabling optional CUDA stream integration")
-  option(ENABLE_CUDA "Enable CUDA stream integration" ON)
+# Detect PyTorch Kineto profiler header.
+find_path(KINETO_HEADER_DIR
+  NAMES torch/csrc/autograd/profiler_kineto.h
+  HINTS ${TORCH_INCLUDE_DIRS}
+)
+if(KINETO_HEADER_DIR)
+  message(STATUS "PyTorch Kineto profiler header detected: ${KINETO_HEADER_DIR}")
+  option(ENABLE_KINETO "Enable PyTorch Kineto CPU/GPU profiler" ON)
 else()
-  option(ENABLE_CUDA "Enable CUDA stream integration" OFF)
+  message(STATUS "PyTorch Kineto header not found; building without Kineto")
+  option(ENABLE_KINETO "Enable PyTorch Kineto CPU/GPU profiler" OFF)
 endif()
 
+# Resolve CUDA support based on INFER_TARGET_DEVICE.
+if(INFER_TARGET_DEVICE_UPPER STREQUAL "CPU")
+  message(STATUS "INFER_TARGET_DEVICE=CPU -> disabling CUDA")
+  set(ENABLE_CUDA OFF CACHE BOOL "Enable CUDA stream pool and CUDA Graphs" FORCE)
+elseif(INFER_TARGET_DEVICE_UPPER STREQUAL "GPU")
+  find_package(CUDAToolkit REQUIRED)
+  if(NOT TORCH_CUDA_LIBRARIES)
+    message(FATAL_ERROR "INFER_TARGET_DEVICE=GPU requested, but LibTorch CUDA libraries were not found")
+  endif()
+  message(STATUS "INFER_TARGET_DEVICE=GPU -> enabling CUDA")
+  set(ENABLE_CUDA ON CACHE BOOL "Enable CUDA stream pool and CUDA Graphs" FORCE)
+else()
+  find_package(CUDAToolkit QUIET)
+  if(CUDAToolkit_FOUND AND TORCH_CUDA_LIBRARIES)
+    message(STATUS "CUDA detected; enabling CUDA stream pool and CUDA Graphs")
+    option(ENABLE_CUDA "Enable CUDA stream pool and CUDA Graphs" ON)
+  else()
+    message(STATUS "CUDA not detected; building CPU-only")
+    option(ENABLE_CUDA "Enable CUDA stream pool and CUDA Graphs" OFF)
+  endif()
+endif()
+
+# Optional jemalloc with heap profiling support.
+set(JEMALLOC_FOUND_INTERNAL OFF)
+if(ENABLE_JEMALLOC)
+  find_path(JEMALLOC_INCLUDE_DIR NAMES jemalloc/jemalloc.h)
+  find_library(JEMALLOC_LIBRARY NAMES jemalloc libjemalloc)
+  if(JEMALLOC_INCLUDE_DIR AND JEMALLOC_LIBRARY)
+    message(STATUS "jemalloc detected: ${JEMALLOC_LIBRARY}")
+    set(JEMALLOC_FOUND_INTERNAL ON)
+  else()
+    message(WARNING "ENABLE_JEMALLOC=ON but jemalloc headers/library were not found; building without jemalloc")
+  endif()
+endif()
+
+# Git version metadata.
 set(COMMIT_HASH "unknown")
 set(BRANCH_NAME "main")
 find_package(Git QUIET)
@@ -84,6 +130,7 @@ set(PROTO_FILES
   proto/model_spec.proto
   proto/batch_config.proto
   proto/kserve_predict_v2.proto
+  proto/profile_service.proto
   proto/data_type.proto
 )
 
@@ -92,18 +139,30 @@ list(GET PROTO_HDRS 0 PB_FILE)
 get_filename_component(PB_PATH ${PB_FILE} DIRECTORY)
 
 get_target_property(GRPC_CPP_PLUGIN_LOCATION gRPC::grpc_cpp_plugin LOCATION)
-set(GRPC_SRCS "${PB_PATH}/kserve_predict_v2.grpc.pb.cc")
-set(GRPC_HDRS "${PB_PATH}/kserve_predict_v2.grpc.pb.h")
-add_custom_command(
-  OUTPUT ${GRPC_SRCS} ${GRPC_HDRS}
-  COMMAND ${Protobuf_PROTOC_EXECUTABLE}
-  ARGS --grpc_out=${PB_PATH}
-       --plugin=protoc-gen-grpc=${GRPC_CPP_PLUGIN_LOCATION}
-       -I ${CMAKE_CURRENT_SOURCE_DIR}/proto
-       ${CMAKE_CURRENT_SOURCE_DIR}/proto/kserve_predict_v2.proto
-  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/proto/kserve_predict_v2.proto
-  COMMENT "Generating gRPC C++ sources from kserve_predict_v2.proto"
+
+set(GRPC_PROTO_FILES
+  proto/kserve_predict_v2.proto
+  proto/profile_service.proto
 )
+set(GRPC_SRCS "")
+set(GRPC_HDRS "")
+foreach(grpc_proto ${GRPC_PROTO_FILES})
+  get_filename_component(proto_name ${grpc_proto} NAME_WE)
+  set(out_cc "${PB_PATH}/${proto_name}.grpc.pb.cc")
+  set(out_h "${PB_PATH}/${proto_name}.grpc.pb.h")
+  add_custom_command(
+    OUTPUT ${out_cc} ${out_h}
+    COMMAND ${Protobuf_PROTOC_EXECUTABLE}
+    ARGS --grpc_out=${PB_PATH}
+         --plugin=protoc-gen-grpc=${GRPC_CPP_PLUGIN_LOCATION}
+         -I ${CMAKE_CURRENT_SOURCE_DIR}/proto
+         ${CMAKE_CURRENT_SOURCE_DIR}/${grpc_proto}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${grpc_proto}
+    COMMENT "Generating gRPC C++ sources from ${grpc_proto}"
+  )
+  list(APPEND GRPC_SRCS ${out_cc})
+  list(APPEND GRPC_HDRS ${out_h})
+endforeach()
 
 add_library(schema ${PROTO_SRCS} ${GRPC_SRCS})
 target_include_directories(schema PUBLIC ${PB_PATH})
@@ -119,7 +178,9 @@ set(INFER_SERVICE_SRCS
   src/model/predict_context.cpp
   src/model/predict_status.cpp
   src/model/servable_model.cpp
+  src/profile/profiler.cpp
   src/servables/aoti_servable.cpp
+  src/servables/cuda_execution_context.cpp
   src/servables/feature_checker.cpp
   src/servables/servable.cpp
   src/servables/tensor_utils.cpp
@@ -128,7 +189,9 @@ set(INFER_SERVICE_SRCS
   src/service/kserve_impl.cpp
   src/service/kserve_infer.cpp
   src/service/metrics.cpp
+  src/service/profile_service_impl.cpp
   src/service/torch_server.cpp
+  src/utils/buffer_pool.cpp
   src/utils/item_utils.cpp
   src/utils/latency_guard.cpp
   src/utils/pbtext.cpp
@@ -161,8 +224,17 @@ target_link_libraries(service PUBLIC
 if(ENABLE_AOTI)
   target_compile_definitions(service PUBLIC ENABLE_AOTI)
 endif()
+if(ENABLE_KINETO)
+  target_compile_definitions(service PUBLIC ENABLE_KINETO)
+endif()
 if(ENABLE_CUDA)
   target_compile_definitions(service PUBLIC ENABLE_CUDA)
+  target_link_libraries(service PUBLIC CUDA::cudart)
+endif()
+if(JEMALLOC_FOUND_INTERNAL)
+  target_compile_definitions(service PUBLIC ENABLE_JEMALLOC)
+  target_include_directories(service PUBLIC ${JEMALLOC_INCLUDE_DIR})
+  target_link_libraries(service PUBLIC ${JEMALLOC_LIBRARY})
 endif()
 
 add_executable(torch_server src/main.cpp)
@@ -177,6 +249,7 @@ set(TEST_FILES
   tests/test_batch_scheduler.cpp
   tests/test_merge.cpp
   tests/test_model_mananger.cpp
+  tests/test_pools_and_profiler.cpp
   tests/test_servable.cpp
   tests/test_versions.cpp
 )

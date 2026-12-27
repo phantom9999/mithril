@@ -1,0 +1,29 @@
+alias(
+    name = "torch_server",
+    actual = "//src:torch_server",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "build_warmup",
+    actual = "//src:build_warmup",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "service",
+    actual = "//src:service",
+    visibility = ["//visibility:public"],
+)
+
+test_suite(
+    name = "all_tests",
+    tests = [
+        "//tests:test_batch_scheduler",
+        "//tests:test_merge",
+        "//tests:test_model_mananger",
+        "//tests:test_pools_and_profiler",
+        "//tests:test_servable",
+        "//tests:test_versions",
+    ],
+)

@@ -1,0 +1,69 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_test")
+
+TEST_COMMON_DEPS = [
+    "//src:service",
+    "//proto:batch_config_cc_proto",
+    "//proto:data_type_cc_proto",
+    "//proto:kserve_predict_v2_cc_proto",
+    "//proto:mock_cc_proto",
+    "//proto:model_spec_cc_proto",
+    "//proto:profile_service_cc_proto",
+    "//proto:server_config_cc_proto",
+    "@boost.test",
+    "@glog",
+    "@protobuf//:protobuf",
+]
+
+cc_test(
+    name = "test_batch_scheduler",
+    srcs = ["test_batch_scheduler.cpp"],
+    local_defines = ["BAZEL_BUILD"],
+    deps = TEST_COMMON_DEPS,
+)
+
+cc_test(
+    name = "test_pools_and_profiler",
+    srcs = ["test_pools_and_profiler.cpp"],
+    local_defines = ["BAZEL_BUILD"],
+    deps = TEST_COMMON_DEPS,
+)
+
+cc_test(
+    name = "test_model_mananger",
+    srcs = ["test_model_mananger.cpp"],
+    data = ["//data:sample_models"],
+    local_defines = ["BAZEL_BUILD"],
+    deps = TEST_COMMON_DEPS,
+)
+
+cc_test(
+    name = "test_servable",
+    srcs = ["test_servable.cpp"],
+    data = ["//data:sample_models"],
+    local_defines = ["BAZEL_BUILD"],
+    deps = TEST_COMMON_DEPS,
+)
+
+cc_test(
+    name = "test_merge",
+    srcs = ["test_merge.cpp"],
+    local_defines = ["BAZEL_BUILD"],
+    deps = TEST_COMMON_DEPS,
+)
+
+cc_test(
+    name = "test_versions",
+    srcs = ["test_versions.cpp"],
+    local_defines = ["BAZEL_BUILD"],
+    deps = TEST_COMMON_DEPS,
+)
+
+cc_binary(
+    name = "test_prometheus",
+    srcs = ["test_prometheus.cpp"],
+    local_defines = ["BAZEL_BUILD"],
+    deps = [
+        "@boost.test",
+        "@prometheus-cpp//pull",
+    ],
+)

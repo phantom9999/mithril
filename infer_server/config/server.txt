@@ -9,6 +9,8 @@ grpc_config {
 torch_runtime_config {
   intra_op_threads: 4
   inter_op_threads: 2
+  server_mode: SERVER_MODE_CPU
+  host_buffer_pool_max_bytes: 268435456
 }
 
 metrics_config {

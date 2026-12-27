@@ -12,8 +12,14 @@
 #include "kserve_predict_v2.pb.h"
 #include "model/predict_context.h"
 #include "model_spec.pb.h"
+#include "profile/profiler.h"
+#include "servables/cuda_execution_context.h"
 #include "servables/tensor_utils.h"
 #include "utils/stop_watch.h"
+
+#ifdef ENABLE_CUDA
+#include <c10/cuda/CUDAGuard.h>
+#endif
 
 namespace torch::serving {
 namespace {
@@ -113,6 +119,8 @@ struct TorchServable::TorchModule {
   std::string label;
   torch::Device device{torch::kCPU};
   bool use_dict_input{true};
+  std::unique_ptr<CudaStreamPool> stream_pool;
+  std::unique_ptr<CudaGraphCache> graph_cache;
 };
 
 TorchServable::TorchServable(TorchRuntimeOptions options) : options_(std::move(options)) {}
@@ -134,6 +142,12 @@ bool TorchServable::Init(const std::string& path) {
 
   if (options_.use_cuda && torch::cuda::is_available()) {
     torch_model->device = torch::Device(torch::kCUDA, static_cast<torch::DeviceIndex>(options_.device_index));
+    torch_model->stream_pool = std::make_unique<CudaStreamPool>(
+        static_cast<c10::DeviceIndex>(options_.device_index), options_.cuda_stream_pool_size);
+    if (options_.enable_cuda_graph) {
+      torch_model->graph_cache = std::make_unique<CudaGraphCache>(
+          static_cast<c10::DeviceIndex>(options_.device_index), options_.cuda_graph_warmup_iters);
+    }
   } else {
     if (options_.use_cuda) {
       LOG(WARNING) << "CUDA requested for " << path << " but CUDA is unavailable; falling back to CPU";
@@ -249,43 +263,110 @@ PredictStatus TorchServable::PredictBatch(const std::vector<PredictContextPtr>& 
     return status;
   }
 
-  std::vector<torch::jit::IValue> inputs;
-  if (module->use_dict_input) {
-    torch::Dict<std::string, torch::Tensor> dict;
-    dict.reserve(input_tensors.size());
-    for (size_t i = 0; i < input_tensors.size(); ++i) {
-      dict.insert(module->compiled_spec.features[i].name, std::move(input_tensors[i]));
+  auto run_forward_on_inputs = [&module](const std::vector<torch::Tensor>& tensors,
+                                         torch::IValue* out_ivalue,
+                                         std::string* err) -> bool {
+    std::vector<torch::jit::IValue> ivals;
+    if (module->use_dict_input) {
+      torch::Dict<std::string, torch::Tensor> dict;
+      dict.reserve(tensors.size());
+      for (size_t i = 0; i < tensors.size(); ++i) {
+        dict.insert(module->compiled_spec.features[i].name, tensors[i]);
+      }
+      ivals.emplace_back(std::move(dict));
+    } else {
+      ivals.reserve(tensors.size());
+      for (const auto& tensor : tensors) {
+        ivals.emplace_back(tensor);
+      }
     }
-    inputs.emplace_back(std::move(dict));
-  } else {
-    inputs.reserve(input_tensors.size());
-    for (auto& tensor : input_tensors) {
-      inputs.emplace_back(std::move(tensor));
+    try {
+      c10::InferenceMode inference_mode(true);
+      *out_ivalue = module->a_module.forward(ivals);
+      return true;
+    } catch (const c10::Error& e) {
+      if (err != nullptr) *err = e.msg();
+      return false;
+    } catch (const std::exception& e) {
+      if (err != nullptr) *err = e.what();
+      return false;
+    } catch (...) {
+      if (err != nullptr) *err = "unknown error";
+      return false;
+    }
+  };
+
+  const int64_t before_predict_us = StopWatch::NowMicros();
+  std::vector<std::pair<std::string, torch::Tensor>> named_outputs;
+  bool executed_via_graph = false;
+
+  if (module->graph_cache != nullptr && module->device.is_cuda()) {
+    std::vector<torch::Tensor> graph_outputs;
+    std::vector<std::string> output_names;
+    auto graph_fn = [&](const std::vector<torch::Tensor>& static_inputs,
+                        void* /*stream_handle*/,
+                        std::vector<torch::Tensor>* out_tensors) -> bool {
+      torch::IValue iv;
+      std::string err;
+      if (!run_forward_on_inputs(static_inputs, &iv, &err)) {
+        return false;
+      }
+      std::vector<std::pair<std::string, torch::Tensor>> pairs;
+      if (!ExtractNamedOutputs(iv, module->spec, &pairs).Ok()) {
+        return false;
+      }
+      out_tensors->clear();
+      out_tensors->reserve(pairs.size());
+      output_names.clear();
+      output_names.reserve(pairs.size());
+      for (auto& kv : pairs) {
+        output_names.push_back(std::move(kv.first));
+        out_tensors->push_back(std::move(kv.second));
+      }
+      return true;
+    };
+    if (module->graph_cache->TryExecute(input_tensors, graph_fn, &graph_outputs)) {
+      executed_via_graph = true;
+      named_outputs.reserve(graph_outputs.size());
+      for (size_t i = 0; i < graph_outputs.size(); ++i) {
+        const std::string name =
+            i < output_names.size() ? output_names[i] : absl::StrCat("output_", i);
+        named_outputs.emplace_back(name, std::move(graph_outputs[i]));
+      }
     }
   }
 
-  const int64_t before_predict_us = StopWatch::NowMicros();
   torch::IValue result;
-  try {
-    c10::InferenceMode inference_mode(true);
-    result = module->a_module.forward(inputs);
-  } catch (const c10::Error& e) {
-    LOG(WARNING) << "TorchScript predict error: " << e.msg();
-    return {PredictStatus::PREDICT_ERROR, e.msg()};
-  } catch (const std::exception& e) {
-    LOG(WARNING) << "TorchScript predict exception: " << e.what();
-    return {PredictStatus::PREDICT_ERROR, e.what()};
-  } catch (...) {
-    LOG(WARNING) << "TorchScript predict unknown error";
-    return {PredictStatus::PREDICT_ERROR, "unknown error"};
+  if (!executed_via_graph) {
+    ScopedTraceSpan span("torchscript.Forward", "torch");
+    std::string err;
+    bool ok = false;
+#ifdef ENABLE_CUDA
+    if (module->stream_pool != nullptr && module->stream_pool->IsEnabled()) {
+      auto lease = module->stream_pool->Acquire();
+      if (lease.Valid()) {
+        c10::cuda::CUDAStreamGuard guard(lease.CudaStream());
+        ok = run_forward_on_inputs(input_tensors, &result, &err);
+      } else {
+        ok = run_forward_on_inputs(input_tensors, &result, &err);
+      }
+    } else {
+      ok = run_forward_on_inputs(input_tensors, &result, &err);
+    }
+#else
+    ok = run_forward_on_inputs(input_tensors, &result, &err);
+#endif
+    if (!ok) {
+      LOG(WARNING) << "TorchScript predict error: " << err;
+      return {PredictStatus::PREDICT_ERROR, err};
+    }
+    status = ExtractNamedOutputs(result, module->spec, &named_outputs);
+    if (!status.Ok()) {
+      return status;
+    }
   }
 
   const int64_t before_unpack_us = StopWatch::NowMicros();
-  std::vector<std::pair<std::string, torch::Tensor>> named_outputs;
-  status = ExtractNamedOutputs(result, module->spec, &named_outputs);
-  if (!status.Ok()) {
-    return status;
-  }
 
   status = UnpackBatchedOutputTensors(named_outputs, contexts, item_sizes, module->version);
   if (!status.Ok()) {

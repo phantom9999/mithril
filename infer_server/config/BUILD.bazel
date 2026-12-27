@@ -1,0 +1,9 @@
+filegroup(
+    name = "configs",
+    srcs = glob([
+        "*.txt",
+        "*.config",
+        "*.flags",
+    ]),
+    visibility = ["//visibility:public"],
+)

@@ -1,5 +1,7 @@
 #define BOOST_TEST_MODULE torch
+#ifndef BAZEL_BUILD
 #define BOOST_TEST_DYN_LINK
+#endif
 #include <boost/test/unit_test.hpp>
 
 #include <iostream>

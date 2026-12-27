@@ -1,5 +1,7 @@
 #define BOOST_TEST_MODULE torch_batch
+#ifndef BAZEL_BUILD
 #define BOOST_TEST_DYN_LINK
+#endif
 #include <boost/test/unit_test.hpp>
 
 #include <atomic>
@@ -237,6 +239,44 @@ BOOST_AUTO_TEST_CASE(backpressure_queue_full) {
   }
   BOOST_CHECK_GE(ok_count.load(), 1);
   BOOST_CHECK_GE(queue_full_count.load(), 1);
+
+  scheduler->Stop();
+}
+
+BOOST_AUTO_TEST_CASE(async_predict_and_large_split) {
+  torch::serving::BatchConfig cfg;
+  cfg.set_enable(true);
+  cfg.set_max_batch_size(2);
+  cfg.set_batch_timeout_micros(20000);
+  cfg.set_max_enqueued_batches(16);
+  cfg.set_num_batch_threads(2);
+  cfg.set_enable_large_batch_splitting(true);
+
+  auto scheduler = std::make_shared<torch::serving::SharedBatchScheduler>(cfg);
+  auto opts = torch::serving::BatchQueueOptions::FromConfig(cfg, "mock");
+  auto queue = scheduler->AddQueue(opts);
+  auto mock = std::make_shared<MockServable>();
+  torch::serving::BatchServable batch_servable(mock, scheduler, queue);
+
+  // Async callback completion for oversized request (5 items split across chunks of <= 2).
+  auto req = MakeRequest(5, 3.0f);
+  inference::ModelInferResponse resp;
+  auto ctx = torch::serving::PredictContext::Acquire(&req, &resp);
+  auto done = std::make_shared<std::promise<torch::serving::PredictStatus>>();
+  auto fut = done->get_future();
+
+  batch_servable.PredictAsync(ctx, [done](torch::serving::PredictStatus st) {
+    done->set_value(std::move(st));
+  });
+
+  auto st = fut.get();
+  BOOST_REQUIRE(st.Ok());
+  BOOST_REQUIRE_EQUAL(resp.outputs_size(), 1);
+  BOOST_CHECK_EQUAL(resp.outputs(0).shape(0), 5);
+  BOOST_REQUIRE_EQUAL(resp.outputs(0).contents().fp32_contents_size(), 10);
+  for (int i = 0; i < 10; ++i) {
+    BOOST_CHECK_CLOSE(resp.outputs(0).contents().fp32_contents(i), (3.0f + i) * 2.0f, 1e-5);
+  }
 
   scheduler->Stop();
 }

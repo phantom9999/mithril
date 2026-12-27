@@ -15,6 +15,12 @@ enum DeviceType {
   DEVICE_CUDA = 1;
 }
 
+enum ServerMode {
+  SERVER_MODE_AUTO = 0;
+  SERVER_MODE_CPU = 1;
+  SERVER_MODE_GPU = 2;
+}
+
 message ServableVersionPolicy {
   // Serve the latest versions (i.e. the ones with the highest version
   // numbers), among those found on disk.
@@ -61,6 +67,9 @@ message ModelConfig {
   bool disable_optimize_for_inference = 13;
   bool require_warmup = 14;
   bool skip_success_file_check = 15;
+  bool enable_cuda_graph = 16;
+  uint32 cuda_graph_warmup_iters = 17;
+  uint32 cuda_stream_pool_size = 18;
 }
 
 message ModelConfigList {
@@ -81,6 +90,9 @@ message ModelManagerConfig {
 message TorchRuntimeConfig {
   int32 intra_op_threads = 1;
   int32 inter_op_threads = 2;
+  ServerMode server_mode = 3;
+  int32 default_gpu_id = 4;
+  uint64 host_buffer_pool_max_bytes = 5;
 }
 
 message GrpcConfig {

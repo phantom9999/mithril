@@ -27,7 +27,9 @@ class ModelManager : public boost::noncopyable {
   explicit ModelManager(BatchMetricsCallback batch_metrics_callback = nullptr);
   ~ModelManager();
 
-  bool Init(const ModelManagerConfig& model_manager_config);
+  bool Init(const ModelManagerConfig& model_manager_config,
+            ServerMode server_mode = ServerMode::AUTO,
+            int32_t default_gpu_id = 0);
   void Stop();
 
   std::shared_ptr<IServable> GetServableByLabel(const std::string& name, const std::string& label);
@@ -56,6 +58,8 @@ class ModelManager : public boost::noncopyable {
   void BackgroundLoop();
 
   ModelManagerConfig config_;
+  ServerMode server_mode_{ServerMode::AUTO};
+  int32_t default_gpu_id_{0};
   BatchMetricsCallback batch_metrics_callback_;
   std::shared_ptr<SharedBatchScheduler> scheduler_;
 

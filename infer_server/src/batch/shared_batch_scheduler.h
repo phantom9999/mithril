@@ -44,9 +44,13 @@ struct BatchQueueOptions {
 struct BatchTask {
   std::shared_ptr<PredictContext> context;
   std::promise<PredictStatus> promise;
+  std::function<void(PredictStatus)> on_complete;
   size_t size{0};
   std::shared_ptr<IServable> servable;
   int64_t enqueue_unix_us{0};
+
+  static std::shared_ptr<BatchTask> Acquire();
+  void Reset();
 };
 using BatchTaskPtr = std::shared_ptr<BatchTask>;
 

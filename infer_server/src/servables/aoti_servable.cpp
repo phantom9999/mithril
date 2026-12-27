@@ -20,6 +20,8 @@
 #include "kserve_predict_v2.pb.h"
 #include "model/predict_context.h"
 #include "model_spec.pb.h"
+#include "profile/profiler.h"
+#include "servables/cuda_execution_context.h"
 #include "servables/tensor_utils.h"
 #include "utils/stop_watch.h"
 
@@ -60,6 +62,8 @@ struct AotiServable::AotiModule {
   ModelVersion version{0};
   std::string label;
   torch::Device device{torch::kCPU};
+  std::unique_ptr<CudaStreamPool> stream_pool;
+  std::unique_ptr<CudaGraphCache> graph_cache;
 };
 
 AotiServable::AotiServable(TorchRuntimeOptions options) : options_(std::move(options)) {}
@@ -88,6 +92,12 @@ bool AotiServable::Init(const std::string& path) {
   if (options_.use_cuda && torch::cuda::is_available()) {
     device_index = static_cast<c10::DeviceIndex>(options_.device_index);
     module->device = torch::Device(torch::kCUDA, device_index);
+    module->stream_pool =
+        std::make_unique<CudaStreamPool>(device_index, options_.cuda_stream_pool_size);
+    if (options_.enable_cuda_graph) {
+      module->graph_cache =
+          std::make_unique<CudaGraphCache>(device_index, options_.cuda_graph_warmup_iters);
+    }
   } else {
     if (options_.use_cuda) {
       LOG(WARNING) << "CUDA requested for AOTI model " << path
@@ -199,27 +209,64 @@ PredictStatus AotiServable::PredictBatch(const std::vector<PredictContextPtr>& c
 
   const int64_t before_predict_us = StopWatch::NowMicros();
   std::vector<at::Tensor> output_tensors;
-  try {
-    c10::InferenceMode inference_mode(true);
+  bool executed_via_graph = false;
+
+  if (module->graph_cache != nullptr && module->device.is_cuda()) {
+    auto graph_fn = [&module](const std::vector<torch::Tensor>& static_inputs,
+                              void* stream_handle,
+                              std::vector<torch::Tensor>* out_tensors) -> bool {
+      try {
+        c10::InferenceMode inference_mode(true);
 #ifdef ENABLE_CUDA
-    if (module->device.is_cuda()) {
-      auto stream = c10::cuda::getCurrentCUDAStream(module->device.index());
-      output_tensors = module->loader->run(input_tensors, reinterpret_cast<void*>(stream.stream()));
-    } else {
-      output_tensors = module->loader->run(input_tensors);
-    }
+        *out_tensors = module->loader->run(static_inputs, stream_handle);
 #else
-    output_tensors = module->loader->run(input_tensors);
+        (void)stream_handle;
+        *out_tensors = module->loader->run(static_inputs);
 #endif
-  } catch (const c10::Error& e) {
-    LOG(WARNING) << "AOTI predict error: " << e.msg();
-    return {PredictStatus::PREDICT_ERROR, e.msg()};
-  } catch (const std::exception& e) {
-    LOG(WARNING) << "AOTI predict exception: " << e.what();
-    return {PredictStatus::PREDICT_ERROR, e.what()};
-  } catch (...) {
-    LOG(WARNING) << "AOTI predict unknown error";
-    return {PredictStatus::PREDICT_ERROR, "unknown error"};
+        return true;
+      } catch (const std::exception& e) {
+        LOG(WARNING) << "AOTI CUDA Graph run error: " << e.what();
+        return false;
+      }
+    };
+    executed_via_graph = module->graph_cache->TryExecute(input_tensors, graph_fn, &output_tensors);
+  }
+
+  if (!executed_via_graph) {
+    ScopedTraceSpan span("aoti.Run", "torch");
+    try {
+      c10::InferenceMode inference_mode(true);
+#ifdef ENABLE_CUDA
+      if (module->device.is_cuda()) {
+        if (module->stream_pool != nullptr && module->stream_pool->IsEnabled()) {
+          auto lease = module->stream_pool->Acquire();
+          if (lease.Valid()) {
+            c10::cuda::CUDAStreamGuard guard(lease.CudaStream());
+            output_tensors = module->loader->run(input_tensors, lease.RawStream());
+          } else {
+            auto stream = c10::cuda::getCurrentCUDAStream(module->device.index());
+            output_tensors = module->loader->run(input_tensors, reinterpret_cast<void*>(stream.stream()));
+          }
+        } else {
+          auto stream = c10::cuda::getCurrentCUDAStream(module->device.index());
+          output_tensors = module->loader->run(input_tensors, reinterpret_cast<void*>(stream.stream()));
+        }
+      } else {
+        output_tensors = module->loader->run(input_tensors);
+      }
+#else
+      output_tensors = module->loader->run(input_tensors);
+#endif
+    } catch (const c10::Error& e) {
+      LOG(WARNING) << "AOTI predict error: " << e.msg();
+      return {PredictStatus::PREDICT_ERROR, e.msg()};
+    } catch (const std::exception& e) {
+      LOG(WARNING) << "AOTI predict exception: " << e.what();
+      return {PredictStatus::PREDICT_ERROR, e.what()};
+    } catch (...) {
+      LOG(WARNING) << "AOTI predict unknown error";
+      return {PredictStatus::PREDICT_ERROR, "unknown error"};
+    }
   }
 
   const int64_t before_unpack_us = StopWatch::NowMicros();
