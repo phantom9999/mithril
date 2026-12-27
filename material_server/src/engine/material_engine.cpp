@@ -8,6 +8,7 @@
 
 #include <glog/logging.h>
 
+#include "profile/profiler.h"
 #include "proto/material.pb.h"
 
 namespace material {
@@ -73,6 +74,7 @@ void MaterialEngine::BatchGet(const BatchGetRequest& request,
     return;
   }
 
+  ScopedTraceSpan root_span("BatchGet", "material");
   response->Clear();
   response->set_trace_id(request.trace_id());
   total_requests_.fetch_add(1, std::memory_order_relaxed);
@@ -123,6 +125,7 @@ void MaterialEngine::BatchGet(const BatchGetRequest& request,
 
   // L1: local sharded in-memory LRU cache.
   if (memory_cache_ && use_local_cache && !remaining_keys.empty()) {
+    ScopedTraceSpan l1_span("L1.BatchGet", "cache");
     auto l1_results = memory_cache_->BatchGet(remaining_keys);
     std::vector<std::string> next_remaining;
     next_remaining.reserve(remaining_keys.size() -
@@ -141,7 +144,12 @@ void MaterialEngine::BatchGet(const BatchGetRequest& request,
 
   // L2: local RocksDB persistent cache.
   if (rocksdb_cache_ && use_local_cache && !remaining_keys.empty()) {
-    auto l2_results = rocksdb_cache_->BatchGet(remaining_keys);
+    std::unordered_map<std::string, std::string> l2_results;
+    {
+      ScopedTraceSpan l2_span("L2.BatchGet", "cache");
+      l2_results = rocksdb_cache_->BatchGet(remaining_keys);
+    }
+    ScopedTraceSpan l2_parse_span("L2.ParseAndBackfillL1", "cache");
     std::vector<std::string> next_remaining;
     next_remaining.reserve(remaining_keys.size());
     std::vector<std::pair<std::string, MaterialRecordPtr>> l1_backfill;
@@ -181,11 +189,16 @@ void MaterialEngine::BatchGet(const BatchGetRequest& request,
   if (!remaining_keys.empty()) {
     std::unordered_map<std::string, std::string> redis_results;
     redis_results.reserve(remaining_keys.size());
-    const bool redis_ok = redis_store_->BatchGet(remaining_keys, &redis_results);
+    bool redis_ok = false;
+    {
+      ScopedTraceSpan redis_span("Redis.BatchGet", "storage");
+      redis_ok = redis_store_->BatchGet(remaining_keys, &redis_results);
+    }
     if (!redis_ok) {
       redis_errors_.fetch_add(1, std::memory_order_relaxed);
     }
 
+    ScopedTraceSpan redis_parse_span("Redis.ParseAndBackfill", "storage");
     std::vector<std::pair<std::string, std::string>> l2_backfill;
     std::vector<std::pair<std::string, MaterialRecordPtr>> l1_backfill;
     if (rocksdb_cache_) {
@@ -252,6 +265,7 @@ void MaterialEngine::BatchGet(const BatchGetRequest& request,
   }
 
   // Assemble response items in request order with optional feature projection.
+  ScopedTraceSpan assemble_span("FilterAndAssemble", "material");
   uint32_t misses = 0;
   uint64_t found_count = 0;
   for (size_t i = 0; i < unique_ids.size(); ++i) {

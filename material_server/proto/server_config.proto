@@ -48,10 +48,17 @@ message ServiceConfig {
   string default_namespace = 2;
 }
 
+message ProfileConfig {
+  string output_dir = 1;
+  int32 default_cpu_duration_sec = 2;
+  uint64 max_trace_events = 3;
+}
+
 message ServerConfig {
   GrpcConfig grpc = 1;
   RedisConfig redis = 2;
   MemoryCacheConfig memory_cache = 3;
   RocksDBCacheConfig rocksdb_cache = 4;
   ServiceConfig service = 5;
+  ProfileConfig profile = 6;
 }

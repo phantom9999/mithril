@@ -11,4 +11,10 @@ inline int64_t NowMs() {
       .count();
 }
 
+inline int64_t NowUs() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
 }  // namespace material

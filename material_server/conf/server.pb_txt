@@ -38,3 +38,9 @@ service {
   max_batch_ids: 1000
   default_namespace: "default"
 }
+
+profile {
+  output_dir: "/tmp/material_profiles"
+  default_cpu_duration_sec: 60
+  max_trace_events: 500000
+}

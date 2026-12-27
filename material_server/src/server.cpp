@@ -13,7 +13,9 @@
 
 #include "common/config_loader.h"
 #include "engine/material_engine.h"
+#include "profile/profiler.h"
 #include "service/material_service_impl.h"
+#include "service/profile_service_impl.h"
 
 DEFINE_string(config_path, "conf/server.pb_txt", "Path to server config file");
 
@@ -42,6 +44,8 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  material::ProfileManager::Global().Configure(config.profile());
+
   auto engine = std::make_shared<material::MaterialEngine>();
   if (!engine->Init(config)) {
     LOG(ERROR) << "Failed to initialize MaterialEngine";
@@ -51,6 +55,7 @@ int main(int argc, char** argv) {
   }
 
   material::MaterialServiceImpl service(engine);
+  material::ProfileServiceImpl profile_service;
 
   grpc::EnableDefaultHealthCheckService(true);
   grpc::reflection::InitProtoReflectionServerBuilderPlugin();
@@ -64,6 +69,7 @@ int main(int argc, char** argv) {
   builder.AddListeningPort(config.grpc().listen_address(),
                            grpc::InsecureServerCredentials());
   builder.RegisterService(&service);
+  builder.RegisterService(&profile_service);
 
   std::unique_ptr<grpc::Server> server(builder.BuildAndStart());
   if (!server) {
@@ -97,6 +103,7 @@ int main(int argc, char** argv) {
     shutdown_thread.join();
   }
 
+  material::ProfileManager::Global().Shutdown();
   LOG(INFO) << "MaterialServer stopped cleanly";
   google::ShutdownGoogleLogging();
   gflags::ShutDownCommandLineFlags();

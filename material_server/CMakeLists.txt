@@ -6,6 +6,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(ENABLE_ROCKSDB "Enable RocksDB L2 local cache" ON)
+option(ENABLE_JEMALLOC "Link jemalloc and enable heap profiling" ON)
+option(ENABLE_CPU_PROFILER "Link gperftools libprofiler for CPU sampling profiles" ON)
 
 find_package(Threads REQUIRED)
 find_package(Protobuf REQUIRED)
@@ -48,6 +50,7 @@ get_target_property(GRPC_CPP_PLUGIN_LOCATION gRPC::grpc_cpp_plugin LOCATION)
 add_library(material_protos
   proto/material.proto
   proto/material_service.proto
+  proto/profile_service.proto
   proto/server_config.proto
 )
 
@@ -61,7 +64,7 @@ protobuf_generate(
 protobuf_generate(
   TARGET material_protos
   LANGUAGE grpc
-  PROTOS proto/material_service.proto
+  PROTOS proto/material_service.proto proto/profile_service.proto
   IMPORT_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
   PROTOC_OUT_DIR ${CMAKE_CURRENT_BINARY_DIR}
   GENERATE_EXTENSIONS .grpc.pb.h .grpc.pb.cc
@@ -76,8 +79,10 @@ add_library(material_core
   src/cache/memory_lru_cache.cpp
   src/cache/rocksdb_cache.cpp
   src/storage/redis_store.cpp
+  src/profile/profiler.cpp
   src/engine/material_engine.cpp
   src/service/material_service_impl.cpp
+  src/service/profile_service_impl.cpp
 )
 
 target_include_directories(material_core PUBLIC
@@ -120,6 +125,34 @@ if(ENABLE_ROCKSDB)
   else()
     target_include_directories(material_core PUBLIC ${ROCKSDB_INCLUDE_DIR})
     target_link_libraries(material_core PUBLIC ${ROCKSDB_LIBRARY})
+  endif()
+endif()
+
+# Optional jemalloc allocator with heap profiling support.
+if(ENABLE_JEMALLOC)
+  find_path(JEMALLOC_INCLUDE_DIR NAMES jemalloc/jemalloc.h)
+  find_library(JEMALLOC_LIBRARY NAMES jemalloc libjemalloc)
+  if(JEMALLOC_INCLUDE_DIR AND JEMALLOC_LIBRARY)
+    message(STATUS "jemalloc detected: ${JEMALLOC_LIBRARY}")
+    target_include_directories(material_core PUBLIC ${JEMALLOC_INCLUDE_DIR})
+    target_link_libraries(material_core PUBLIC ${JEMALLOC_LIBRARY})
+    target_compile_definitions(material_core PUBLIC ENABLE_JEMALLOC)
+  else()
+    message(WARNING "ENABLE_JEMALLOC=ON but jemalloc headers/library not found; building without jemalloc")
+  endif()
+endif()
+
+# Optional gperftools libprofiler for CPU sampling profiles (do NOT link tcmalloc).
+if(ENABLE_CPU_PROFILER)
+  find_path(GPERFTOOLS_INCLUDE_DIR NAMES gperftools/profiler.h)
+  find_library(GPERFTOOLS_PROFILER_LIBRARY NAMES profiler libprofiler)
+  if(GPERFTOOLS_INCLUDE_DIR AND GPERFTOOLS_PROFILER_LIBRARY)
+    message(STATUS "gperftools libprofiler detected: ${GPERFTOOLS_PROFILER_LIBRARY}")
+    target_include_directories(material_core PUBLIC ${GPERFTOOLS_INCLUDE_DIR})
+    target_link_libraries(material_core PUBLIC ${GPERFTOOLS_PROFILER_LIBRARY})
+    target_compile_definitions(material_core PUBLIC ENABLE_CPU_PROFILER)
+  else()
+    message(WARNING "ENABLE_CPU_PROFILER=ON but gperftools libprofiler not found; keeping built-in Chrome Trace only")
   endif()
 endif()
 

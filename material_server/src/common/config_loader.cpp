@@ -63,6 +63,17 @@ void ApplyDefaults(ServerConfig* config) {
   if (svc->default_namespace().empty()) {
     svc->set_default_namespace("default");
   }
+
+  auto* profile = config->mutable_profile();
+  if (profile->output_dir().empty()) {
+    profile->set_output_dir("/tmp/material_profiles");
+  }
+  if (profile->default_cpu_duration_sec() <= 0) {
+    profile->set_default_cpu_duration_sec(60);
+  }
+  if (profile->max_trace_events() == 0) {
+    profile->set_max_trace_events(500000);
+  }
 }
 
 bool ValidateConfig(const ServerConfig& config, std::string* error_msg) {
