@@ -1,7 +1,0 @@
-syntax="proto3";
-
-package protos;
-
-message AccountTable {
-    uint64 id = 1;
-}

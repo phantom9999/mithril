@@ -1,18 +1,28 @@
 #pragma once
 
-#include "protos/material_service.grpc.pb.h"
+#include <memory>
 
-class MaterialServiceImpl : public protos::MaterialService::Service {
-public:
-  grpc::Status Find(::grpc::ServerContext *context,
-                    const ::protos::FindRequest *request,
-                    ::protos::FindResponse *response) override;
-  grpc::Status Table(::grpc::ServerContext *context,
-                     const ::protos::TableRequest *request,
-                     ::protos::TableResponse *response) override;
-  grpc::Status Status(::grpc::ServerContext *context,
-                      const ::protos::StatusRequest *request,
-                      ::protos::StatusResponse *response) override;
+#include <grpcpp/grpcpp.h>
+
+#include "engine/material_engine.h"
+#include "proto/material_service.grpc.pb.h"
+
+namespace material {
+
+class MaterialServiceImpl final : public MaterialService::Service {
+ public:
+  explicit MaterialServiceImpl(std::shared_ptr<MaterialEngine> engine);
+
+  grpc::Status BatchGet(grpc::ServerContext* context,
+                        const BatchGetRequest* request,
+                        BatchGetResponse* response) override;
+
+  grpc::Status GetStats(grpc::ServerContext* context,
+                        const GetStatsRequest* request,
+                        GetStatsResponse* response) override;
+
+ private:
+  std::shared_ptr<MaterialEngine> engine_;
 };
 
-
+}  // namespace material

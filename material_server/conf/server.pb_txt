@@ -1,0 +1,40 @@
+grpc {
+  listen_address: "0.0.0.0:8080"
+  max_receive_message_size_mb: 16
+  max_send_message_size_mb: 64
+}
+
+redis {
+  mode: STANDALONE
+  host: "127.0.0.1"
+  port: 6379
+  password: ""
+  db: 0
+  connect_timeout_ms: 500
+  socket_timeout_ms: 500
+  pool_size: 8
+  key_prefix: "mat"
+  mget_batch_size: 100
+}
+
+memory_cache {
+  enabled: true
+  max_entries: 100000
+  shard_count: 64
+  ttl_seconds: 300
+}
+
+rocksdb_cache {
+  enabled: false
+  db_path: "/tmp/material_rocksdb_cache"
+  ttl_seconds: 3600
+  block_cache_mb: 256
+  write_buffer_mb: 64
+  max_open_files: 1000
+  create_if_missing: true
+}
+
+service {
+  max_batch_ids: 1000
+  default_namespace: "default"
+}

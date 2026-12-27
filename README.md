@@ -1,44 +1,42 @@
 # mithril
 
-# 代码汇总
-- 项目类代码
-    - apollo-cpp
-        - apollo配置平台的cpp客户端 
-        - 支持一站式配置反序列化、容灾等功能
-    - infer_server
-        - 支持pytorch、onnx的在线推理服务
-    - faiss_server
-        - 基于faiss实现的向量检索服务
-        - 支持建库、超惨优化
-    - strategy_server
-        - 基于taskflow实现的策略服务
-    - flow_engine
-        - 基于boost.fiber实现的图引擎服务
-    - taskflow_java
-        - java版本的图引擎服务
-    - feature_server
-        - 特征服务实现
-    - material_server(todo)
-        - 正排服务实现
-    - redis_forward_index(todo)
-        - 基于redis实现的正排系统
-- 工具类代码
-    - pb_base_conf
-        - 基于protobuf text格式实现的配置系统
-    - jeprof_in_use
-        - 在线服务继承jeprof内存分析工具
-    - concurrent_lru_cache
-        - 支持并发的lru缓存
-    - chromium_base(todo)
-        - chromium的工具代码收集
-    - hhvm_utils
-        - hhvm带的工具箱
-    - normal_structs
-        - 一些常用的数据结构
-- 工具收集
-    - cmake_source
-        - 基于cmake实现依赖拉去及打平
-    - docker_dev
-        - docker的编译镜像
-    
+C++ 在线服务、基础组件与工具代码集合。
 
+## 代码汇总
+
+### 项目类代码
+- [apollo-cpp](apollo-cpp)
+  - Apollo 配置平台的 C++ 客户端
+  - 支持一站式配置反序列化、容灾等功能
+- [infer_server](infer_server)
+  - 支持 PyTorch、ONNX 的在线推理服务
+- [faiss_server](faiss_server)
+  - 基于 Faiss 实现的向量检索服务
+  - 支持建库、超参优化
+- [strategy_server](strategy_server)
+  - 基于 Taskflow 实现的策略服务
+- [flow_engine](flow_engine)
+  - 基于 Boost.Fiber 实现的图引擎服务
+- [feature_server](feature_server)
+  - 特征服务实现
+- [material_server](material_server)
+  - 基于 gRPC + Protobuf + Redis 的通用正排（物料）查询服务
+  - 支持多类型特征过滤、可选本地内存 LRU 与 RocksDB 多级缓存及统计接口
+
+### 工具与学习代码
+- [pb_base_conf](pb_base_conf)
+  - 基于 Protobuf TextFormat 实现的配置系统
+- [jeprof_in_use](jeprof_in_use)
+  - 在线服务集成 jeprof 内存分析工具
+- [concurrent_lru_cache](concurrent_lru_cache)
+  - 支持并发的 LRU 缓存
+- [normal_structs](normal_structs)
+  - 一些常用的数据结构
+- [cuda_learning](cuda_learning)
+  - CUDA 编程学习示例
+
+### 构建与开发环境
+- [cmake_source](cmake_source)
+  - 基于 CMake 实现依赖拉取及打平
+- [docker_dev](docker_dev)
+  - Docker 编译镜像集合

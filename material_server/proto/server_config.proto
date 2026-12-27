@@ -1,0 +1,57 @@
+syntax = "proto3";
+
+package material;
+
+message GrpcConfig {
+  string listen_address = 1;
+  int32 max_receive_message_size_mb = 2;
+  int32 max_send_message_size_mb = 3;
+}
+
+message RedisConfig {
+  enum Mode {
+    STANDALONE = 0;
+    CLUSTER = 1;
+  }
+
+  Mode mode = 1;
+  string host = 2;
+  int32 port = 3;
+  string password = 4;
+  int32 db = 5;
+  int32 connect_timeout_ms = 6;
+  int32 socket_timeout_ms = 7;
+  int32 pool_size = 8;
+  string key_prefix = 9;
+  int32 mget_batch_size = 10;
+}
+
+message MemoryCacheConfig {
+  bool enabled = 1;
+  uint64 max_entries = 2;
+  uint32 shard_count = 3;
+  int64 ttl_seconds = 4;
+}
+
+message RocksDBCacheConfig {
+  bool enabled = 1;
+  string db_path = 2;
+  int64 ttl_seconds = 3;
+  uint64 block_cache_mb = 4;
+  uint64 write_buffer_mb = 5;
+  int32 max_open_files = 6;
+  bool create_if_missing = 7;
+}
+
+message ServiceConfig {
+  int32 max_batch_ids = 1;
+  string default_namespace = 2;
+}
+
+message ServerConfig {
+  GrpcConfig grpc = 1;
+  RedisConfig redis = 2;
+  MemoryCacheConfig memory_cache = 3;
+  RocksDBCacheConfig rocksdb_cache = 4;
+  ServiceConfig service = 5;
+}
