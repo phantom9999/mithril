@@ -6,6 +6,7 @@
 
 #include <ATen/Parallel.h>
 #include <absl/strings/str_format.h>
+#include <absl/strings/str_split.h>
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 #include <grpcpp/ext/proto_server_reflection_plugin.h>
@@ -20,6 +21,7 @@
 #include "model/model_define.h"
 #include "model/model_manager.h"
 #include "profile/profiler.h"
+#include "servables/custom_op_registry.h"
 #include "server_config.pb.h"
 #include "service/kserve_impl.h"
 #include "service/metrics.h"
@@ -31,6 +33,7 @@ DEFINE_string(config, "config/server.txt", "Path to server config text proto");
 DEFINE_string(device_mode, "", "Override runtime device mode: auto | cpu | gpu");
 DEFINE_int32(gpu_id, -1, "Override default GPU device index when running in gpu mode");
 DEFINE_string(profile_dir, "/tmp/infer_profiles", "Default output directory for CPU/GPU/jemalloc profiles");
+DEFINE_string(custom_op_libs, "", "Comma-separated paths to external custom op plugin .so libraries");
 
 namespace torch::serving {
 namespace {
@@ -131,6 +134,27 @@ bool TorchServer::Init() {
     LOG(INFO) << "Running in " << ServerModeToString(resolved_mode) << " mode";
   }
 
+  // Load global external custom op / Triton-AOT plugin libraries before model loading.
+  std::vector<std::string> global_op_libs;
+  bool empty_cuda_cache_on_unload = false;
+  if (server_config.has_torch_runtime_config()) {
+    const auto& rt = server_config.torch_runtime_config();
+    global_op_libs.assign(rt.custom_op_libs().begin(), rt.custom_op_libs().end());
+    empty_cuda_cache_on_unload = rt.empty_cuda_cache_on_unload();
+  }
+  if (!FLAGS_custom_op_libs.empty()) {
+    for (absl::string_view part : absl::StrSplit(FLAGS_custom_op_libs, ',', absl::SkipEmpty())) {
+      global_op_libs.emplace_back(part);
+    }
+  }
+  if (!global_op_libs.empty()) {
+    std::string op_err;
+    if (!CustomOpRegistry::Global().LoadLibraries(global_op_libs, &op_err)) {
+      LOG(ERROR) << "Failed loading global custom_op_libs: " << op_err;
+      return false;
+    }
+  }
+
   torch::jit::setGraphExecutorOptimize(true);
 
   auto registry = std::make_shared<prometheus::Registry>();
@@ -146,14 +170,32 @@ bool TorchServer::Init() {
     metrics_ = std::make_shared<Metrics>(registry);
   }
 
-  auto batch_metrics_cb = [metrics = metrics_](const std::string& model_name,
-                                               size_t batch_size,
-                                               double avg_queue_wait_us) {
+  ModelManager::Hooks hooks;
+  hooks.empty_cuda_cache_on_unload = empty_cuda_cache_on_unload;
+  hooks.batch_metrics_cb = [metrics = metrics_](const std::string& model_name,
+                                                size_t batch_size,
+                                                double avg_queue_wait_us) {
     if (metrics != nullptr) {
       metrics->ObserveBatch(model_name, batch_size, avg_queue_wait_us);
     }
   };
-  model_manager_ = std::make_shared<ModelManager>(batch_metrics_cb);
+  hooks.cuda_graph_event_cb = [metrics = metrics_](const std::string& model_name,
+                                                   const std::string& event) {
+    if (metrics != nullptr) {
+      metrics->RecordCudaGraphEvent(model_name, event);
+    }
+  };
+  hooks.loaded_versions_cb = [metrics = metrics_](const std::string& model_name, size_t count) {
+    if (metrics != nullptr) {
+      metrics->SetModelLoadedVersions(model_name, count);
+    }
+  };
+  hooks.refresh_gauges_cb = [metrics = metrics_]() {
+    if (metrics != nullptr) {
+      metrics->RefreshRuntimeGauges();
+    }
+  };
+  model_manager_ = std::make_shared<ModelManager>(std::move(hooks));
 
   if (!model_manager_->Init(server_config.model_manager_config(), resolved_mode, default_gpu_id)) {
     LOG(WARNING) << "model manager init error";

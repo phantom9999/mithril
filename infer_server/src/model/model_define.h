@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <vector>
 
 namespace torch::serving {
 
@@ -61,7 +63,13 @@ struct TorchRuntimeOptions {
   bool enable_cuda_graph{false};
   uint32_t cuda_graph_warmup_iters{3};
   uint32_t cuda_stream_pool_size{4};
+  uint32_t cuda_graph_pool_size{2};
+  bool pre_capture_cuda_graphs{true};
+  std::vector<uint32_t> pre_capture_batch_sizes;
   bool aoti_use_stream_affinity{false};
+  std::vector<std::string> custom_op_libs;
+  std::string model_name;
+  std::function<void(const std::string& model_name, const std::string& event)> cuda_graph_event_cb;
 };
 
 }

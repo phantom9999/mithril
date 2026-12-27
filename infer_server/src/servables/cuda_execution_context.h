@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -17,6 +18,19 @@
 #endif
 
 namespace torch::serving {
+
+struct CompiledModelSpec;
+
+struct CudaGraphStats {
+  uint64_t hits{0};
+  uint64_t misses{0};
+  uint64_t captures{0};
+  uint64_t fallbacks{0};
+  size_t cached_shapes{0};
+  size_t total_slots{0};
+};
+
+using CudaGraphEventCallback = std::function<void(const std::string& event)>;
 
 // Per-model pool of non-default CUDA streams enabling concurrent kernel execution.
 // Compiles to a lightweight no-op stub when ENABLE_CUDA is not defined.
@@ -71,30 +85,40 @@ class CudaStreamPool {
 #endif
 };
 
-// Per-model cache of captured CUDA Graphs keyed by input (dtype, shape) signature.
-// Works seamlessly with BatchConfig.allowed_batch_sizes fixed batch tiers.
+// Per-model multi-slot cache of captured CUDA Graphs keyed by input (dtype, shape) signature.
+// Features:
+//   - Multiple parallel graph slots per hot batch tier (avoids mutex serialization).
+//   - Direct replay -> pinned HostBufferPool D2H copy (eliminates GPU t.clone() overhead).
+//   - Warmup-time eager pre-capture for fixed allowed_batch_sizes tiers.
 class CudaGraphCache {
  public:
   using ExecuteFn = std::function<bool(const std::vector<torch::Tensor>& inputs,
                                        void* stream_handle,
                                        std::vector<torch::Tensor>* outputs)>;
 
-  CudaGraphCache(c10::DeviceIndex device_index, uint32_t warmup_iters = 3);
+  CudaGraphCache(c10::DeviceIndex device_index,
+                 uint32_t warmup_iters = 3,
+                 uint32_t pool_size_per_shape = 2,
+                 CudaGraphEventCallback event_cb = nullptr);
 
   // Attempts to execute via a cached or newly captured CUDA Graph.
-  // Returns true on success (outputs populated).
-  // Returns false if CUDA Graphs are disabled or capture failed for this signature
-  // (caller should fall back to normal stream execution).
+  // When successful, outputs contain ready-to-unpack CPU tensors copied directly
+  // into pooled pinned host buffers (no intermediate GPU clone).
   bool TryExecute(const std::vector<torch::Tensor>& inputs,
                   const ExecuteFn& fn,
                   std::vector<torch::Tensor>* outputs);
 
+  // Pre-captures one graph slot per batch size during model Init() when all trailing
+  // feature dimensions are static. Returns the number of successfully captured tiers.
+  size_t PreCaptureBatchSizes(const std::vector<uint32_t>& batch_sizes,
+                              const CompiledModelSpec& compiled_spec,
+                              const ExecuteFn& fn);
+
   size_t CachedGraphCount() const;
+  CudaGraphStats Stats() const;
 
  private:
-  static std::string BuildSignatureKey(const std::vector<torch::Tensor>& inputs);
-
-  struct GraphEntry {
+  struct GraphSlot {
     std::mutex mu;
     std::vector<torch::Tensor> static_inputs;
     std::vector<torch::Tensor> static_outputs;
@@ -104,11 +128,32 @@ class CudaGraphCache {
 #endif
   };
 
+  struct ShapeGraphPool {
+    std::mutex pool_mu;
+    std::vector<std::shared_ptr<GraphSlot>> slots;
+    size_t rr_cursor{0};
+  };
+
+  static std::string BuildSignatureKey(const std::vector<torch::Tensor>& inputs);
+  void EmitEvent(const char* event_name) const;
+  std::shared_ptr<GraphSlot> CaptureNewSlot(const std::string& key,
+                                            const std::vector<torch::Tensor>& template_inputs,
+                                            const ExecuteFn& fn,
+                                            std::vector<torch::Tensor>* first_outputs_cpu);
+
   c10::DeviceIndex device_index_{-1};
   uint32_t warmup_iters_{3};
+  uint32_t pool_size_per_shape_{2};
+  CudaGraphEventCallback event_cb_;
+
   mutable std::mutex map_mutex_;
-  std::unordered_map<std::string, std::shared_ptr<GraphEntry>> entries_;
+  std::unordered_map<std::string, std::shared_ptr<ShapeGraphPool>> entries_;
   std::unordered_set<std::string> non_capturable_;
+
+  std::atomic<uint64_t> hits_{0};
+  std::atomic<uint64_t> misses_{0};
+  std::atomic<uint64_t> captures_{0};
+  std::atomic<uint64_t> fallbacks_{0};
 };
 
 }

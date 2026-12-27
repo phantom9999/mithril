@@ -3,6 +3,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <ctime>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -24,7 +25,16 @@ class ModelLoadPolicy;
 
 class ModelManager : public boost::noncopyable {
  public:
+  struct Hooks {
+    BatchMetricsCallback batch_metrics_cb;
+    std::function<void(const std::string& model_name, const std::string& event)> cuda_graph_event_cb;
+    std::function<void(const std::string& model_name, size_t count)> loaded_versions_cb;
+    std::function<void()> refresh_gauges_cb;
+    bool empty_cuda_cache_on_unload{false};
+  };
+
   explicit ModelManager(BatchMetricsCallback batch_metrics_callback = nullptr);
+  explicit ModelManager(Hooks hooks);
   ~ModelManager();
 
   bool Init(const ModelManagerConfig& model_manager_config,
@@ -60,6 +70,7 @@ class ModelManager : public boost::noncopyable {
   ModelManagerConfig config_;
   ServerMode server_mode_{ServerMode::AUTO};
   int32_t default_gpu_id_{0};
+  Hooks hooks_;
   BatchMetricsCallback batch_metrics_callback_;
   std::shared_ptr<SharedBatchScheduler> scheduler_;
 

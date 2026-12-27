@@ -8,6 +8,10 @@
 #include <boost/filesystem.hpp>
 #include <glog/logging.h>
 
+#ifdef ENABLE_CUDA
+#include <c10/cuda/CUDACachingAllocator.h>
+#endif
+
 #include "servables/servable.h"
 #include "utils/stop_watch.h"
 
@@ -16,10 +20,12 @@ namespace torch::serving {
 ServableModel::ServableModel(std::shared_ptr<ServableFactory> factory,
                              std::string model_name,
                              std::string model_path,
-                             uint32_t max_load_retries)
+                             uint32_t max_load_retries,
+                             bool empty_cuda_cache_on_unload)
     : model_name_(std::move(model_name)),
       model_path_(std::move(model_path)),
       max_load_retries_(max_load_retries),
+      empty_cuda_cache_on_unload_(empty_cuda_cache_on_unload),
       factory_(std::move(factory)) {}
 
 std::shared_ptr<IServable> ServableModel::GetServableByLabel(const std::string& label) {
@@ -229,6 +235,11 @@ void ServableModel::RmServable(ModelVersion model_version) {
   }
   // Destroy servable outside the lock so in-flight callers finish safely.
   removed.reset();
+#ifdef ENABLE_CUDA
+  if (empty_cuda_cache_on_unload_) {
+    c10::cuda::CUDACachingAllocator::emptyCache();
+  }
+#endif
   LOG(INFO) << "model " << model_name_ << " version " << model_version << " UNLOADED";
 }
 
@@ -248,6 +259,11 @@ void ServableModel::UnloadAll() {
     label_to_version_.clear();
   }
   to_release.clear();
+#ifdef ENABLE_CUDA
+  if (empty_cuda_cache_on_unload_) {
+    c10::cuda::CUDACachingAllocator::emptyCache();
+  }
+#endif
   LOG(INFO) << "model " << model_name_ << " unloaded all versions";
 }
 

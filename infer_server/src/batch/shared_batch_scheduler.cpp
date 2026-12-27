@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <unordered_map>
 
 #include <glog/logging.h>
@@ -54,11 +55,30 @@ BatchTaskPtr BatchTask::Acquire() {
   return GetBatchTaskPool().Acquire();
 }
 
+void CompleteTask(const BatchTaskPtr& task, const PredictStatus& status) {
+  if (task == nullptr) {
+    return;
+  }
+  if (task->on_complete) {
+    auto cb = std::move(task->on_complete);
+    try {
+      cb(status);
+    } catch (...) {
+    }
+  } else {
+    try {
+      task->promise.set_value(status);
+    } catch (...) {
+    }
+  }
+}
+
 void BatchTask::Reset() {
   context.reset();
   promise = std::promise<PredictStatus>{};
   on_complete = nullptr;
   size = 0;
+  length_bucket = 0;
   servable.reset();
   enqueue_unix_us = 0;
 }
@@ -70,6 +90,9 @@ BatchQueueOptions BatchQueueOptions::FromConfig(const BatchConfig& config, const
   opts.max_enqueued_batches = config.max_enqueued_batches() > 0 ? config.max_enqueued_batches() : 64;
   opts.pad_variable_length_inputs = config.pad_variable_length_inputs();
   opts.enable_large_batch_splitting = config.enable_large_batch_splitting();
+  opts.enable_adaptive_batching = config.enable_adaptive_batching();
+  opts.min_batch_timeout_micros =
+      std::min(config.min_batch_timeout_micros(), opts.batch_timeout_micros);
   opts.model_name = model_name;
 
   opts.allowed_batch_sizes.reserve(config.allowed_batch_sizes_size());
@@ -86,6 +109,18 @@ BatchQueueOptions BatchQueueOptions::FromConfig(const BatchConfig& config, const
   if (!opts.allowed_batch_sizes.empty() && opts.allowed_batch_sizes.back() > opts.max_batch_size) {
     opts.max_batch_size = opts.allowed_batch_sizes.back();
   }
+
+  opts.length_buckets.reserve(config.length_buckets_size());
+  for (int i = 0; i < config.length_buckets_size(); ++i) {
+    const uint32_t b = config.length_buckets(i);
+    if (b > 0) {
+      opts.length_buckets.push_back(b);
+    }
+  }
+  std::sort(opts.length_buckets.begin(), opts.length_buckets.end());
+  opts.length_buckets.erase(
+      std::unique(opts.length_buckets.begin(), opts.length_buckets.end()),
+      opts.length_buckets.end());
   return opts;
 }
 
@@ -99,6 +134,18 @@ uint32_t BatchQueueOptions::SelectPaddedBatchSize(size_t actual_batch_size) cons
     }
   }
   return 0;
+}
+
+size_t BatchQueueOptions::SelectLengthBucket(size_t max_seq_len) const {
+  if (length_buckets.empty()) {
+    return 0;
+  }
+  for (uint32_t b : length_buckets) {
+    if (max_seq_len <= static_cast<size_t>(b)) {
+      return static_cast<size_t>(b);
+    }
+  }
+  return std::numeric_limits<size_t>::max();
 }
 
 void MergeRequest(const std::vector<const inference::ModelInferRequest*>& request_list,
@@ -318,6 +365,36 @@ void SplitResponse(const inference::ModelInferResponse& response,
 
 ServableQueue::ServableQueue(BatchQueueOptions options) : options_(std::move(options)) {}
 
+size_t ServableQueue::TotalQueuedBatchesLocked() const {
+  return ready_batches_.size() + open_by_bucket_.size();
+}
+
+uint32_t ServableQueue::EffectiveTimeoutMicrosLocked() const {
+  if (!options_.enable_adaptive_batching || options_.batch_timeout_micros == 0) {
+    return options_.batch_timeout_micros;
+  }
+  // Combine queue pressure and EWMA fill ratio to tune timeout dynamically:
+  // low load -> near min_batch_timeout_micros (lower latency);
+  // high load -> near batch_timeout_micros (higher throughput).
+  const double queue_pressure = std::min(1.0, static_cast<double>(ready_batches_.size()) / 2.0);
+  const double load_factor = std::max(ewma_fill_ratio_, queue_pressure);
+  const double min_us = static_cast<double>(options_.min_batch_timeout_micros);
+  const double max_us = static_cast<double>(options_.batch_timeout_micros);
+  return static_cast<uint32_t>(min_us + (max_us - min_us) * std::clamp(load_factor, 0.0, 1.0));
+}
+
+uint32_t ServableQueue::EffectiveTimeoutMicros() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return EffectiveTimeoutMicrosLocked();
+}
+
+void ServableQueue::RecordBatchExecuted(size_t actual_batch_size) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const double fill =
+      std::min(1.0, static_cast<double>(actual_batch_size) / std::max<double>(1.0, options_.max_batch_size));
+  ewma_fill_ratio_ = 0.7 * ewma_fill_ratio_ + 0.3 * fill;
+}
+
 PredictStatus ServableQueue::AddTask(const BatchTaskPtr& task,
                                      bool* should_notify_now,
                                      bool* has_new_deadline,
@@ -332,43 +409,55 @@ PredictStatus ServableQueue::AddTask(const BatchTaskPtr& task,
     return {PredictStatus::INVALID_ARGUMENT, "task size exceeds max_batch_size"};
   }
 
+  const size_t bucket_key = options_.length_buckets.empty() ? 0 : task->length_bucket;
   const auto now = std::chrono::steady_clock::now();
   std::lock_guard<std::mutex> lock(mutex_);
   if (closing_) {
     return {PredictStatus::MISS_SERVABLE, "servable queue is closing"};
   }
 
-  // Close current open batch if adding this task would exceed max_batch_size.
-  if (!batches_.empty()) {
-    auto& back = batches_.back();
-    if (!back->closed && back->item_size + task->size > options_.max_batch_size) {
-      back->closed = true;
+  auto it = open_by_bucket_.find(bucket_key);
+  if (it != open_by_bucket_.end()) {
+    auto& open_group = it->second;
+    if (open_group->item_size + task->size > options_.max_batch_size) {
+      open_group->closed = true;
+      ready_batches_.push_back(std::move(open_group));
+      open_by_bucket_.erase(it);
+      it = open_by_bucket_.end();
       *should_notify_now = true;
     }
   }
 
   bool created_new_batch = false;
-  if (batches_.empty() || batches_.back()->closed) {
-    if (batches_.size() >= options_.max_enqueued_batches) {
+  BatchTaskGroupPtr target_group;
+  if (it == open_by_bucket_.end()) {
+    if (TotalQueuedBatchesLocked() >= options_.max_enqueued_batches) {
       return {PredictStatus::QUEUE_FULL, "batch queue is full"};
     }
-    auto group = std::make_shared<BatchTaskGroup>();
-    group->earliest_enqueue_time = now;
-    group->task_list.reserve(std::min<size_t>(options_.max_batch_size, 64));
-    batches_.push_back(std::move(group));
+    target_group = std::make_shared<BatchTaskGroup>();
+    target_group->earliest_enqueue_time = now;
+    target_group->length_bucket = bucket_key;
+    target_group->task_list.reserve(std::min<size_t>(options_.max_batch_size, 64));
     created_new_batch = true;
+  } else {
+    target_group = it->second;
   }
 
-  auto& back = batches_.back();
-  back->task_list.push_back(task);
-  back->item_size += task->size;
+  target_group->task_list.push_back(task);
+  target_group->item_size += task->size;
 
-  if (back->item_size >= options_.max_batch_size || options_.batch_timeout_micros == 0) {
-    back->closed = true;
+  const uint32_t timeout_us = EffectiveTimeoutMicrosLocked();
+  if (target_group->item_size >= options_.max_batch_size || timeout_us == 0) {
+    target_group->closed = true;
+    ready_batches_.push_back(std::move(target_group));
+    if (it != open_by_bucket_.end()) {
+      open_by_bucket_.erase(it);
+    }
     *should_notify_now = true;
   } else if (created_new_batch) {
+    open_by_bucket_[bucket_key] = target_group;
     *has_new_deadline = true;
-    *new_deadline = back->earliest_enqueue_time + std::chrono::microseconds(options_.batch_timeout_micros);
+    *new_deadline = target_group->earliest_enqueue_time + std::chrono::microseconds(timeout_us);
   }
 
   return {PredictStatus::OK};
@@ -378,27 +467,31 @@ BatchTaskGroupPtr ServableQueue::PopReadyBatch(std::chrono::steady_clock::time_p
                                                bool* has_pending_deadline,
                                                std::chrono::steady_clock::time_point* next_deadline) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (batches_.empty()) {
+  if (!ready_batches_.empty()) {
+    auto group = std::move(ready_batches_.front());
+    ready_batches_.pop_front();
+    return group;
+  }
+  if (open_by_bucket_.empty()) {
     return nullptr;
   }
 
-  auto& front = batches_.front();
-  const auto deadline =
-      front->earliest_enqueue_time + std::chrono::microseconds(options_.batch_timeout_micros);
-  const bool ready = front->closed ||
-                     front->item_size >= options_.max_batch_size ||
-                     now >= deadline ||
-                     (closing_ && !front->task_list.empty());
-  if (ready) {
-    auto group = std::move(front);
-    batches_.pop_front();
-    return group;
-  }
-
-  if (has_pending_deadline != nullptr && next_deadline != nullptr) {
-    if (!*has_pending_deadline || deadline < *next_deadline) {
-      *has_pending_deadline = true;
-      *next_deadline = deadline;
+  const uint32_t timeout_us = EffectiveTimeoutMicrosLocked();
+  // Find any expired/closing open bucket; otherwise track the earliest deadline.
+  for (auto it = open_by_bucket_.begin(); it != open_by_bucket_.end(); ++it) {
+    auto& group = it->second;
+    const auto deadline = group->earliest_enqueue_time + std::chrono::microseconds(timeout_us);
+    if (group->closed || group->item_size >= options_.max_batch_size || now >= deadline ||
+        (closing_ && !group->task_list.empty())) {
+      auto ready = std::move(group);
+      open_by_bucket_.erase(it);
+      return ready;
+    }
+    if (has_pending_deadline != nullptr && next_deadline != nullptr) {
+      if (!*has_pending_deadline || deadline < *next_deadline) {
+        *has_pending_deadline = true;
+        *next_deadline = deadline;
+      }
     }
   }
   return nullptr;
@@ -407,11 +500,18 @@ BatchTaskGroupPtr ServableQueue::PopReadyBatch(std::chrono::steady_clock::time_p
 void ServableQueue::Stop() {
   std::lock_guard<std::mutex> lock(mutex_);
   closing_ = true;
+  for (auto& kv : open_by_bucket_) {
+    if (kv.second != nullptr && !kv.second->task_list.empty()) {
+      kv.second->closed = true;
+      ready_batches_.push_back(std::move(kv.second));
+    }
+  }
+  open_by_bucket_.clear();
 }
 
 bool ServableQueue::IsDrained() const {
   std::lock_guard<std::mutex> lock(mutex_);
-  return closing_ && batches_.empty();
+  return closing_ && ready_batches_.empty() && open_by_bucket_.empty();
 }
 
 void ServableQueue::AbortAll(const PredictStatus& status) {
@@ -419,32 +519,27 @@ void ServableQueue::AbortAll(const PredictStatus& status) {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     closing_ = true;
-    pending.swap(batches_);
+    pending.swap(ready_batches_);
+    for (auto& kv : open_by_bucket_) {
+      if (kv.second != nullptr) {
+        pending.push_back(std::move(kv.second));
+      }
+    }
+    open_by_bucket_.clear();
   }
   for (auto& group : pending) {
     for (auto& task : group->task_list) {
-      if (task != nullptr) {
-        if (task->on_complete) {
-          auto cb = std::move(task->on_complete);
-          try {
-            cb(status);
-          } catch (...) {
-          }
-        } else {
-          try {
-            task->promise.set_value(status);
-          } catch (...) {
-          }
-        }
-      }
+      CompleteTask(task, status);
     }
   }
 }
 
 SharedBatchScheduler::SharedBatchScheduler(const BatchConfig& config,
-                                           BatchMetricsCallback metrics_callback)
+                                           BatchMetricsCallback metrics_callback,
+                                           BatchShedCallback shed_callback)
     : default_options_(BatchQueueOptions::FromConfig(config)),
-      metrics_callback_(std::move(metrics_callback)) {
+      metrics_callback_(std::move(metrics_callback)),
+      shed_callback_(std::move(shed_callback)) {
   uint32_t num_threads = config.num_batch_threads();
   if (num_threads == 0) {
     num_threads = std::max<uint32_t>(1, std::thread::hardware_concurrency());
@@ -515,6 +610,7 @@ void SharedBatchScheduler::Stop() {
 void SharedBatchScheduler::WorkerLoop() {
   while (true) {
     BatchTaskGroupPtr ready_group;
+    ServableQueuePtr ready_queue;
     BatchQueueOptions group_options;
     bool has_pending_deadline = false;
     std::chrono::steady_clock::time_point next_deadline{};
@@ -535,6 +631,7 @@ void SharedBatchScheduler::WorkerLoop() {
           auto group = q->PopReadyBatch(now, &has_pending_deadline, &next_deadline);
           if (group != nullptr) {
             ready_group = std::move(group);
+            ready_queue = q;
             group_options = q->Options();
             next_queue_index_ = (next_queue_index_ + 1) % queues_.size();
             break;
@@ -569,11 +666,37 @@ void SharedBatchScheduler::WorkerLoop() {
     }
 
     const int64_t after_queue_us = StopWatch::NowMicros();
-    auto servable = ready_group->task_list.front()->servable;
+
+    // Deadline shedding & client cancellation filter before packing/inference.
+    std::vector<BatchTaskPtr> active_tasks;
+    active_tasks.reserve(ready_group->task_list.size());
+    size_t active_items = 0;
+    for (auto& task : ready_group->task_list) {
+      if (task == nullptr || task->context == nullptr) {
+        CompleteTask(task, {PredictStatus::NULLPTR, "null task context"});
+        continue;
+      }
+      auto shed_status = task->context->CheckCancelledOrExpired();
+      if (!shed_status.Ok()) {
+        if (shed_callback_ != nullptr && !group_options.model_name.empty()) {
+          shed_callback_(group_options.model_name,
+                         shed_status.Code() == PredictStatus::CANCELLED ? "cancelled" : "deadline_exceeded");
+        }
+        CompleteTask(task, std::move(shed_status));
+        continue;
+      }
+      active_items += task->size;
+      active_tasks.push_back(std::move(task));
+    }
+    if (active_tasks.empty()) {
+      continue;
+    }
+
+    auto servable = active_tasks.front()->servable;
     std::vector<PredictContextPtr> contexts;
-    contexts.reserve(ready_group->task_list.size());
+    contexts.reserve(active_tasks.size());
     double queue_wait_sum_us = 0.0;
-    for (const auto& task : ready_group->task_list) {
+    for (const auto& task : active_tasks) {
       task->context->time_state_.before_queue_us = task->enqueue_unix_us;
       task->context->time_state_.after_queue_us = after_queue_us;
       if (after_queue_us >= task->enqueue_unix_us) {
@@ -582,7 +705,7 @@ void SharedBatchScheduler::WorkerLoop() {
       contexts.push_back(task->context);
     }
 
-    const uint32_t padded_batch_size = group_options.SelectPaddedBatchSize(ready_group->item_size);
+    const uint32_t padded_batch_size = group_options.SelectPaddedBatchSize(active_items);
     PredictStatus status;
     if (servable == nullptr) {
       status = {PredictStatus::NULLPTR, "servable is null in batch worker"};
@@ -599,24 +722,16 @@ void SharedBatchScheduler::WorkerLoop() {
       }
     }
 
+    if (ready_queue != nullptr) {
+      ready_queue->RecordBatchExecuted(active_items);
+    }
     if (metrics_callback_ != nullptr && !group_options.model_name.empty()) {
-      const double avg_wait = queue_wait_sum_us / static_cast<double>(ready_group->task_list.size());
-      metrics_callback_(group_options.model_name, ready_group->item_size, avg_wait);
+      const double avg_wait = queue_wait_sum_us / static_cast<double>(active_tasks.size());
+      metrics_callback_(group_options.model_name, active_items, avg_wait);
     }
 
-    for (auto& task : ready_group->task_list) {
-      if (task->on_complete) {
-        auto cb = std::move(task->on_complete);
-        try {
-          cb(status);
-        } catch (...) {
-        }
-      } else {
-        try {
-          task->promise.set_value(status);
-        } catch (...) {
-        }
-      }
+    for (auto& task : active_tasks) {
+      CompleteTask(task, status);
     }
   }
 }

@@ -38,4 +38,13 @@ message BatchConfig {
   // Whether to split a single request whose batch dimension exceeds
   // 'max_batch_size' into chunks of at most 'max_batch_size'.
   bool enable_large_batch_splitting = 8;
+
+  // Adaptive timeout: dynamically interpolates timeout between
+  // 'min_batch_timeout_micros' (low load) and 'batch_timeout_micros' (high load).
+  bool enable_adaptive_batching = 9;
+  uint32 min_batch_timeout_micros = 10;
+
+  // Optional sequence length buckets (ascending, e.g. [32, 128, 512]) used to
+  // group variable-length requests with similar trailing dimensions together.
+  repeated uint32 length_buckets = 11;
 }

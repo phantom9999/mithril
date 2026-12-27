@@ -42,6 +42,8 @@ model_manager_config {
     allowed_batch_sizes: 32
     pad_variable_length_inputs: false
     enable_large_batch_splitting: true
+    enable_adaptive_batching: true
+    min_batch_timeout_micros: 200
   }
 
   model_configs {

@@ -195,6 +195,7 @@ set(INFER_SERVICE_SRCS
   src/profile/profiler.cpp
   src/servables/aoti_servable.cpp
   src/servables/cuda_execution_context.cpp
+  src/servables/custom_op_registry.cpp
   src/servables/feature_checker.cpp
   src/servables/servable.cpp
   src/servables/tensor_utils.cpp
@@ -233,6 +234,7 @@ target_link_libraries(service PUBLIC
   Boost::filesystem
   prometheus-cpp::pull
   Threads::Threads
+  ${CMAKE_DL_LIBS}
 )
 
 if(ENABLE_AOTI)

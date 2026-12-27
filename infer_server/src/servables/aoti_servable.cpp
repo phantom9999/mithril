@@ -28,6 +28,7 @@
 #include "model_spec.pb.h"
 #include "profile/profiler.h"
 #include "servables/cuda_execution_context.h"
+#include "servables/custom_op_registry.h"
 #include "servables/tensor_utils.h"
 #include "utils/stop_watch.h"
 
@@ -101,8 +102,17 @@ bool AotiServable::Init(const std::string& path) {
     module->stream_pool =
         std::make_unique<CudaStreamPool>(device_index, options_.cuda_stream_pool_size);
     if (options_.enable_cuda_graph) {
-      module->graph_cache =
-          std::make_unique<CudaGraphCache>(device_index, options_.cuda_graph_warmup_iters);
+      CudaGraphEventCallback ev_cb;
+      if (options_.cuda_graph_event_cb) {
+        const std::string model_name = options_.model_name;
+        auto cb = options_.cuda_graph_event_cb;
+        ev_cb = [model_name, cb](const std::string& ev) { cb(model_name, ev); };
+      }
+      module->graph_cache = std::make_unique<CudaGraphCache>(
+          device_index,
+          options_.cuda_graph_warmup_iters,
+          options_.cuda_graph_pool_size,
+          std::move(ev_cb));
     }
   } else {
     if (options_.use_cuda) {
@@ -110,6 +120,14 @@ bool AotiServable::Init(const std::string& path) {
                    << " but CUDA is unavailable; falling back to CPU";
     }
     module->device = torch::Device(torch::kCPU);
+  }
+
+  if (!options_.custom_op_libs.empty()) {
+    std::string op_err;
+    if (!CustomOpRegistry::Global().LoadLibraries(options_.custom_op_libs, &op_err)) {
+      LOG(WARNING) << "failed loading custom op libs for AOTI model " << path << ": " << op_err;
+      return false;
+    }
   }
 
   auto model_file = model_dir / AOTI_MODEL_FILE;
@@ -181,6 +199,32 @@ bool AotiServable::Init(const std::string& path) {
   if (!Warmup(path, options_.require_warmup)) {
     aoti_module_.reset();
     return false;
+  }
+
+  if (module->graph_cache != nullptr &&
+      module->device.is_cuda() &&
+      options_.pre_capture_cuda_graphs &&
+      !options_.pre_capture_batch_sizes.empty()) {
+    auto pre_fn = [&module](const std::vector<torch::Tensor>& static_inputs,
+                            void* stream_handle,
+                            std::vector<torch::Tensor>* out_tensors) -> bool {
+      try {
+        c10::InferenceMode im(true);
+#ifdef ENABLE_CUDA
+        *out_tensors = module->loader->run(static_inputs, stream_handle);
+#else
+        (void)stream_handle;
+        *out_tensors = module->loader->run(static_inputs);
+#endif
+        return true;
+      } catch (const std::exception& e) {
+        LOG(WARNING) << "AOTI pre-capture error: " << e.what();
+        return false;
+      }
+    };
+    const size_t captured = module->graph_cache->PreCaptureBatchSizes(
+        options_.pre_capture_batch_sizes, module->compiled_spec, pre_fn);
+    LOG(INFO) << "AOTI pre-captured " << captured << " CUDA Graph batch tiers for " << path;
   }
 
   LOG(INFO) << "loaded AOTI model path:" << path

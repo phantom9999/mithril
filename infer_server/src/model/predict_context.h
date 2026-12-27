@@ -1,8 +1,12 @@
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
+
+#include "model/predict_status.h"
 
 namespace inference {
 class ModelInferRequest;
@@ -39,9 +43,23 @@ class PredictContext {
   bool Check() const;
   bool UseRawOutput() const;
 
+  void SetDeadline(std::chrono::system_clock::time_point deadline);
+  bool HasDeadline() const { return has_deadline_; }
+  std::chrono::system_clock::time_point Deadline() const { return deadline_; }
+
+  void MarkCancelled();
+  bool IsCancelled() const { return cancelled_.load(std::memory_order_acquire); }
+  bool IsExpired() const;
+  PredictStatus CheckCancelledOrExpired() const;
+
   const inference::ModelInferRequest* request_{nullptr};
   inference::ModelInferResponse* response_{nullptr};
   TimeState time_state_;
+
+ private:
+  std::chrono::system_clock::time_point deadline_{};
+  bool has_deadline_{false};
+  std::atomic<bool> cancelled_{false};
 };
 
 using PredictContextPtr = std::shared_ptr<PredictContext>;

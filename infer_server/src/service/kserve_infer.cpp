@@ -1,5 +1,6 @@
 #include "kserve_impl.h"
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -35,6 +36,10 @@ grpc::StatusCode ToGrpcCode(PredictStatus::Status code) {
       return grpc::NOT_FOUND;
     case PredictStatus::QUEUE_FULL:
       return grpc::RESOURCE_EXHAUSTED;
+    case PredictStatus::DEADLINE_EXCEEDED:
+      return grpc::DEADLINE_EXCEEDED;
+    case PredictStatus::CANCELLED:
+      return grpc::CANCELLED;
     case PredictStatus::UNSUPPORTED_BACKEND:
       return grpc::UNIMPLEMENTED;
     case PredictStatus::NULLPTR:
@@ -64,7 +69,8 @@ std::shared_ptr<IServable> GetServableBySpec(const std::shared_ptr<ModelManager>
 
 class InferUnaryReactor final : public grpc::ServerUnaryReactor {
  public:
-  InferUnaryReactor(const inference::ModelInferRequest* request,
+  InferUnaryReactor(grpc::CallbackServerContext* rpc_context,
+                    const inference::ModelInferRequest* request,
                     inference::ModelInferResponse* response,
                     std::shared_ptr<Metrics> metrics,
                     prometheus::Summary* service_summary,
@@ -72,6 +78,8 @@ class InferUnaryReactor final : public grpc::ServerUnaryReactor {
                     std::shared_ptr<IServable> servable)
       : request_(request),
         response_(response),
+        deadline_(rpc_context != nullptr ? rpc_context->deadline()
+                                         : std::chrono::system_clock::time_point::max()),
         metrics_(std::move(metrics)),
         service_summary_(service_summary),
         model_summary_(model_summary),
@@ -84,13 +92,30 @@ class InferUnaryReactor final : public grpc::ServerUnaryReactor {
 
   void Start() {
     auto ctx = PredictContext::Acquire(request_, response_);
+    ctx->SetDeadline(deadline_);
+    if (cancelled_.load(std::memory_order_acquire)) {
+      ctx->MarkCancelled();
+    }
+    predict_ctx_ = ctx;
     servable_->PredictAsync(ctx, [this, ctx](PredictStatus status) { OnComplete(ctx, std::move(status)); });
+  }
+
+  void OnCancel() override {
+    cancelled_.store(true, std::memory_order_release);
+    if (predict_ctx_ != nullptr) {
+      predict_ctx_->MarkCancelled();
+    }
   }
 
   void OnDone() override { delete this; }
 
  private:
   void OnComplete(const PredictContextPtr& ctx, PredictStatus status) {
+    bool expected = false;
+    if (!finished_.compare_exchange_strong(expected, true)) {
+      return;
+    }
+
     const absl::Time end_time = absl::Now();
     const double latency_us = absl::ToDoubleMicroseconds(end_time - start_time_);
     if (service_summary_ != nullptr) {
@@ -111,6 +136,13 @@ class InferUnaryReactor final : public grpc::ServerUnaryReactor {
 
     if (!status.Ok()) {
       if (metrics_ != nullptr) {
+        if (status.Code() == PredictStatus::DEADLINE_EXCEEDED) {
+          metrics_->RecordShed(model_name_, "deadline_exceeded");
+        } else if (status.Code() == PredictStatus::CANCELLED) {
+          metrics_->RecordShed(model_name_, "cancelled");
+        } else if (status.Code() == PredictStatus::QUEUE_FULL) {
+          metrics_->RecordShed(model_name_, "queue_full");
+        }
         metrics_->RecordRequest(model_name_, "ERROR");
       }
       Finish({ToGrpcCode(status.Code()), status.Message()});
@@ -142,14 +174,18 @@ class InferUnaryReactor final : public grpc::ServerUnaryReactor {
 
   const inference::ModelInferRequest* request_{nullptr};
   inference::ModelInferResponse* response_{nullptr};
+  std::chrono::system_clock::time_point deadline_{std::chrono::system_clock::time_point::max()};
   std::shared_ptr<Metrics> metrics_;
   prometheus::Summary* service_summary_{nullptr};
   prometheus::Summary* model_summary_{nullptr};
   std::shared_ptr<IServable> servable_;
+  PredictContextPtr predict_ctx_;
   std::string model_name_;
   absl::Time start_time_;
   bool trace_enabled_{false};
   int64_t trace_start_us_{0};
+  std::atomic<bool> cancelled_{false};
+  std::atomic<bool> finished_{false};
 };
 
 }  // namespace
@@ -165,6 +201,14 @@ grpc::ServerUnaryReactor* KServeImpl::ModelInfer(::grpc::CallbackServerContext* 
   if (request->model_name().empty()) {
     auto* reactor = context->DefaultReactor();
     reactor->Finish({grpc::INVALID_ARGUMENT, "missing model_name"});
+    return reactor;
+  }
+  if (context != nullptr && context->IsCancelled()) {
+    if (metrics_ != nullptr) {
+      metrics_->RecordShed(request->model_name(), "cancelled");
+    }
+    auto* reactor = context->DefaultReactor();
+    reactor->Finish({grpc::CANCELLED, "request already cancelled"});
     return reactor;
   }
   if (model_manager_ == nullptr) {
@@ -186,7 +230,7 @@ grpc::ServerUnaryReactor* KServeImpl::ModelInfer(::grpc::CallbackServerContext* 
   prometheus::Summary* model_summary =
       metrics_ != nullptr ? metrics_->GetOrCreateModelSummary(request->model_name()) : nullptr;
   auto* reactor = new InferUnaryReactor(
-      request, response, metrics_, service_metrics_, model_summary, std::move(servable));
+      context, request, response, metrics_, service_metrics_, model_summary, std::move(servable));
   reactor->Start();
   return reactor;
 }

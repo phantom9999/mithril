@@ -71,6 +71,9 @@ message ModelConfig {
   uint32 cuda_graph_warmup_iters = 17;
   uint32 cuda_stream_pool_size = 18;
   bool aoti_use_stream_affinity = 19;
+  uint32 cuda_graph_pool_size = 20;
+  bool disable_cuda_graph_pre_capture = 21;
+  repeated string custom_op_libs = 22;
 }
 
 message ModelConfigList {
@@ -94,6 +97,8 @@ message TorchRuntimeConfig {
   ServerMode server_mode = 3;
   int32 default_gpu_id = 4;
   uint64 host_buffer_pool_max_bytes = 5;
+  repeated string custom_op_libs = 6;
+  bool empty_cuda_cache_on_unload = 7;
 }
 
 message GrpcConfig {

@@ -311,6 +311,13 @@ void BatchServable::PredictAsync(const std::shared_ptr<PredictContext>& predict_
     callback({PredictStatus::NULLPTR, "underlying servable is null"});
     return;
   }
+  if (predict_context != nullptr) {
+    auto shed_status = predict_context->CheckCancelledOrExpired();
+    if (!shed_status.Ok()) {
+      callback(std::move(shed_status));
+      return;
+    }
+  }
   if (servable_queue_ == nullptr || scheduler_ == nullptr) {
     callback(servable_->Predict(predict_context));
     return;
@@ -338,10 +345,25 @@ void BatchServable::PredictAsync(const std::shared_ptr<PredictContext>& predict_
     return;
   }
 
+  // Compute sequence length bucket from max trailing dimension when bucketing is enabled.
+  size_t length_bucket = 0;
+  if (!opts.length_buckets.empty()) {
+    size_t max_seq_len = 0;
+    for (const auto& input : predict_context->request_->inputs()) {
+      for (int d = 1; d < input.shape_size(); ++d) {
+        if (input.shape(d) > 0) {
+          max_seq_len = std::max(max_seq_len, static_cast<size_t>(input.shape(d)));
+        }
+      }
+    }
+    length_bucket = opts.SelectLengthBucket(max_seq_len);
+  }
+
   auto task = BatchTask::Acquire();
   task->servable = servable_;
   task->context = predict_context;
   task->size = item_count;
+  task->length_bucket = length_bucket;
   task->enqueue_unix_us = StopWatch::NowMicros();
   task->on_complete = std::move(callback);
 

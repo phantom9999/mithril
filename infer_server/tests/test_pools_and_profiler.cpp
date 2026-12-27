@@ -12,6 +12,7 @@
 #include "kserve_predict_v2.pb.h"
 #include "model/predict_context.h"
 #include "profile/profiler.h"
+#include "servables/custom_op_registry.h"
 #include "utils/buffer_pool.h"
 #include "utils/object_pool.h"
 
@@ -98,4 +99,11 @@ BOOST_AUTO_TEST_CASE(profile_manager_cpu_trace_lifecycle) {
   BOOST_CHECK(json.find("unit_test.Span") != std::string::npos);
 
   mgr.Shutdown();
+}
+
+BOOST_AUTO_TEST_CASE(custom_op_registry_missing_lib) {
+  auto& reg = torch::serving::CustomOpRegistry::Global();
+  std::string err;
+  BOOST_CHECK(!reg.LoadLibrary("/tmp/definitely_missing_custom_op.so", &err));
+  BOOST_CHECK(!err.empty());
 }

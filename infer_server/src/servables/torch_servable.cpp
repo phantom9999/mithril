@@ -14,6 +14,7 @@
 #include "model_spec.pb.h"
 #include "profile/profiler.h"
 #include "servables/cuda_execution_context.h"
+#include "servables/custom_op_registry.h"
 #include "servables/tensor_utils.h"
 #include "utils/stop_watch.h"
 
@@ -145,14 +146,31 @@ bool TorchServable::Init(const std::string& path) {
     torch_model->stream_pool = std::make_unique<CudaStreamPool>(
         static_cast<c10::DeviceIndex>(options_.device_index), options_.cuda_stream_pool_size);
     if (options_.enable_cuda_graph) {
+      CudaGraphEventCallback ev_cb;
+      if (options_.cuda_graph_event_cb) {
+        const std::string model_name = options_.model_name;
+        auto cb = options_.cuda_graph_event_cb;
+        ev_cb = [model_name, cb](const std::string& ev) { cb(model_name, ev); };
+      }
       torch_model->graph_cache = std::make_unique<CudaGraphCache>(
-          static_cast<c10::DeviceIndex>(options_.device_index), options_.cuda_graph_warmup_iters);
+          static_cast<c10::DeviceIndex>(options_.device_index),
+          options_.cuda_graph_warmup_iters,
+          options_.cuda_graph_pool_size,
+          std::move(ev_cb));
     }
   } else {
     if (options_.use_cuda) {
       LOG(WARNING) << "CUDA requested for " << path << " but CUDA is unavailable; falling back to CPU";
     }
     torch_model->device = torch::Device(torch::kCPU);
+  }
+
+  if (!options_.custom_op_libs.empty()) {
+    std::string op_err;
+    if (!CustomOpRegistry::Global().LoadLibraries(options_.custom_op_libs, &op_err)) {
+      LOG(WARNING) << "failed loading custom op libs for TorchScript model " << path << ": " << op_err;
+      return false;
+    }
   }
 
   auto model_file = model_dir / TORCHSCRIPT_MODEL_FILE;
@@ -194,6 +212,51 @@ bool TorchServable::Init(const std::string& path) {
   if (!Warmup(path, options_.require_warmup)) {
     torch_module_.reset();
     return false;
+  }
+
+  // Eagerly pre-capture CUDA Graphs for allowed_batch_sizes to eliminate first-request latency spikes.
+  if (torch_model->graph_cache != nullptr &&
+      torch_model->device.is_cuda() &&
+      options_.pre_capture_cuda_graphs &&
+      !options_.pre_capture_batch_sizes.empty()) {
+    auto pre_fn = [&torch_model](const std::vector<torch::Tensor>& static_inputs,
+                                 void* /*stream_handle*/,
+                                 std::vector<torch::Tensor>* out_tensors) -> bool {
+      std::vector<torch::jit::IValue> ivals;
+      if (torch_model->use_dict_input) {
+        torch::Dict<std::string, torch::Tensor> dict;
+        dict.reserve(static_inputs.size());
+        for (size_t i = 0; i < static_inputs.size(); ++i) {
+          dict.insert(torch_model->compiled_spec.features[i].name, static_inputs[i]);
+        }
+        ivals.emplace_back(std::move(dict));
+      } else {
+        ivals.reserve(static_inputs.size());
+        for (const auto& t : static_inputs) {
+          ivals.emplace_back(t);
+        }
+      }
+      try {
+        c10::InferenceMode im(true);
+        torch::IValue iv = torch_model->a_module.forward(ivals);
+        std::vector<std::pair<std::string, torch::Tensor>> pairs;
+        if (!ExtractNamedOutputs(iv, torch_model->spec, &pairs).Ok()) {
+          return false;
+        }
+        out_tensors->clear();
+        out_tensors->reserve(pairs.size());
+        for (auto& kv : pairs) {
+          out_tensors->push_back(std::move(kv.second));
+        }
+        return true;
+      } catch (const std::exception& e) {
+        LOG(WARNING) << "TorchScript pre-capture error: " << e.what();
+        return false;
+      }
+    };
+    const size_t captured = torch_model->graph_cache->PreCaptureBatchSizes(
+        options_.pre_capture_batch_sizes, torch_model->compiled_spec, pre_fn);
+    LOG(INFO) << "TorchScript pre-captured " << captured << " CUDA Graph batch tiers for " << path;
   }
 
   LOG(INFO) << "loaded TorchScript model path:" << path

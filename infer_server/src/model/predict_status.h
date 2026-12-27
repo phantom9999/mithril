@@ -23,6 +23,8 @@ class PredictStatus {
     UNSUPPORTED_BACKEND,
     INVALID_ARGUMENT,
     MODEL_NOT_FOUND,
+    DEADLINE_EXCEEDED,
+    CANCELLED,
   };
 
   PredictStatus() = default;

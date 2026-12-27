@@ -34,7 +34,8 @@ class ServableModel {
   ServableModel(std::shared_ptr<ServableFactory> factory,
                 std::string model_name,
                 std::string model_path,
-                uint32_t max_load_retries = 3);
+                uint32_t max_load_retries = 3,
+                bool empty_cuda_cache_on_unload = false);
   virtual ~ServableModel() = default;
 
   std::shared_ptr<IServable> GetServableByLabel(const std::string& label);
@@ -60,6 +61,7 @@ class ServableModel {
   const std::string model_name_;
   const std::string model_path_;
   const uint32_t max_load_retries_{3};
+  const bool empty_cuda_cache_on_unload_{false};
   mutable std::shared_mutex shared_mutex_{};
   std::map<ModelVersion, std::shared_ptr<IServable>, std::greater<>> servable_versions_{};
   std::unordered_map<std::string, std::set<ModelVersion, std::greater<>>> label_to_version_{};

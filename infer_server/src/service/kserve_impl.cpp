@@ -84,6 +84,9 @@ grpc::ServerUnaryReactor* KServeImpl::ServerMetadata(::grpc::CallbackServerConte
   response->add_extensions(std::string("mode_") + ServerModeToString(server_mode_));
   response->add_extensions("async_callback_grpc");
   response->add_extensions("dynamic_batching");
+  response->add_extensions("adaptive_batching");
+  response->add_extensions("deadline_shedding");
+  response->add_extensions("custom_ops");
   response->add_extensions("model_repository_control");
   response->add_extensions("profile_service");
   reactor->Finish(grpc::Status::OK);

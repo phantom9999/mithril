@@ -135,8 +135,18 @@ bool SameDeploymentTarget(const ModelConfig& a, const ModelConfig& b) {
       a.enable_cuda_graph() != b.enable_cuda_graph() ||
       a.cuda_graph_warmup_iters() != b.cuda_graph_warmup_iters() ||
       a.cuda_stream_pool_size() != b.cuda_stream_pool_size() ||
+      a.cuda_graph_pool_size() != b.cuda_graph_pool_size() ||
+      a.disable_cuda_graph_pre_capture() != b.disable_cuda_graph_pre_capture() ||
       a.aoti_use_stream_affinity() != b.aoti_use_stream_affinity()) {
     return false;
+  }
+  if (a.custom_op_libs_size() != b.custom_op_libs_size()) {
+    return false;
+  }
+  for (int i = 0; i < a.custom_op_libs_size(); ++i) {
+    if (a.custom_op_libs(i) != b.custom_op_libs(i)) {
+      return false;
+    }
   }
   return google::protobuf::util::MessageDifferencer::Equals(a.policy(), b.policy()) &&
          google::protobuf::util::MessageDifferencer::Equals(a.batch_config(), b.batch_config());
@@ -162,7 +172,13 @@ bool ReadFileToString(const std::string& path, std::string* out) {
 }  // namespace
 
 ModelManager::ModelManager(BatchMetricsCallback batch_metrics_callback)
-    : batch_metrics_callback_(std::move(batch_metrics_callback)) {}
+    : batch_metrics_callback_(std::move(batch_metrics_callback)) {
+  hooks_.batch_metrics_cb = batch_metrics_callback_;
+}
+
+ModelManager::ModelManager(Hooks hooks)
+    : hooks_(std::move(hooks)),
+      batch_metrics_callback_(hooks_.batch_metrics_cb) {}
 
 ModelManager::~ModelManager() {
   Stop();
@@ -188,6 +204,20 @@ std::shared_ptr<ModelLoadPolicy> ModelManager::BuildModelPolicy(const ModelConfi
       config.cuda_graph_warmup_iters() > 0 ? config.cuda_graph_warmup_iters() : 3;
   runtime_opts.cuda_stream_pool_size =
       config.cuda_stream_pool_size() > 0 ? config.cuda_stream_pool_size() : 4;
+  runtime_opts.cuda_graph_pool_size =
+      config.cuda_graph_pool_size() > 0 ? config.cuda_graph_pool_size() : 2;
+  runtime_opts.pre_capture_cuda_graphs = !config.disable_cuda_graph_pre_capture();
+  runtime_opts.model_name = config.name();
+  runtime_opts.cuda_graph_event_cb = hooks_.cuda_graph_event_cb;
+  runtime_opts.custom_op_libs.assign(config.custom_op_libs().begin(), config.custom_op_libs().end());
+  const BatchConfig& effective_batch_cfg =
+      config.has_batch_config() ? config.batch_config() : config_.batch_config();
+  runtime_opts.pre_capture_batch_sizes.reserve(effective_batch_cfg.allowed_batch_sizes_size());
+  for (int i = 0; i < effective_batch_cfg.allowed_batch_sizes_size(); ++i) {
+    if (effective_batch_cfg.allowed_batch_sizes(i) > 0) {
+      runtime_opts.pre_capture_batch_sizes.push_back(effective_batch_cfg.allowed_batch_sizes(i));
+    }
+  }
   runtime_opts.aoti_num_runners = config.aoti_num_runners() > 0 ? config.aoti_num_runners() : 1;
   runtime_opts.aoti_run_single_threaded = config.aoti_run_single_threaded();
   runtime_opts.aoti_use_stream_affinity = config.aoti_use_stream_affinity();
@@ -197,15 +227,13 @@ std::shared_ptr<ModelLoadPolicy> ModelManager::BuildModelPolicy(const ModelConfi
 
   std::shared_ptr<ServableFactory> factory = std::make_shared<TorchFactory>(runtime_opts);
   if (config.use_batch() && scheduler_ != nullptr) {
-    const BatchConfig& effective_batch_cfg =
-        config.has_batch_config() ? config.batch_config() : config_.batch_config();
     auto queue_opts = BatchQueueOptions::FromConfig(effective_batch_cfg, config.name());
     factory = std::make_shared<BatchFactory>(std::move(factory), scheduler_, std::move(queue_opts));
   }
 
   const uint32_t max_retries = config_.max_load_retries() > 0 ? config_.max_load_retries() : 3;
-  auto servable_model =
-      std::make_unique<ServableModel>(std::move(factory), config.name(), config.path(), max_retries);
+  auto servable_model = std::make_unique<ServableModel>(
+      std::move(factory), config.name(), config.path(), max_retries, hooks_.empty_cuda_cache_on_unload);
   servable_model->UpdateVersionLabels(ExtractLabels(config));
 
   switch (config.policy().policy_choice_case()) {
@@ -359,6 +387,11 @@ void ModelManager::ScanSingleModel(const ModelEntry& entry) {
   }
 
   entry.policy->UpdateModel(&model_state);
+  if (hooks_.loaded_versions_cb) {
+    std::unordered_set<ModelVersion> updated_versions;
+    entry.policy->GetAllVersion(&updated_versions);
+    hooks_.loaded_versions_cb(entry.config.name(), updated_versions.size());
+  }
 }
 
 void ModelManager::ScanAllModels() {
@@ -459,6 +492,9 @@ void ModelManager::BackgroundLoop() {
     }
     if (now >= next_model_scan) {
       ScanAllModels();
+      if (hooks_.refresh_gauges_cb) {
+        hooks_.refresh_gauges_cb();
+      }
       next_model_scan = std::chrono::steady_clock::now() + std::chrono::seconds(poll_sec);
     }
   }

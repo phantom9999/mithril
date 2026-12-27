@@ -44,12 +44,18 @@ void PredictContext::Init(const inference::ModelInferRequest* request, inference
   response_ = response;
   time_state_.Reset();
   time_state_.start_us = absl::ToUnixMicros(absl::Now());
+  deadline_ = {};
+  has_deadline_ = false;
+  cancelled_.store(false, std::memory_order_release);
 }
 
 void PredictContext::Reset() {
   request_ = nullptr;
   response_ = nullptr;
   time_state_.Reset();
+  deadline_ = {};
+  has_deadline_ = false;
+  cancelled_.store(false, std::memory_order_release);
 }
 
 bool PredictContext::Check() const {
@@ -66,6 +72,34 @@ bool PredictContext::UseRawOutput() const {
     return it->second.bool_param();
   }
   return request_->raw_input_contents_size() > 0;
+}
+
+void PredictContext::SetDeadline(std::chrono::system_clock::time_point deadline) {
+  if (deadline != std::chrono::system_clock::time_point::max()) {
+    deadline_ = deadline;
+    has_deadline_ = true;
+  }
+}
+
+void PredictContext::MarkCancelled() {
+  cancelled_.store(true, std::memory_order_release);
+}
+
+bool PredictContext::IsExpired() const {
+  if (!has_deadline_) {
+    return false;
+  }
+  return std::chrono::system_clock::now() >= deadline_;
+}
+
+PredictStatus PredictContext::CheckCancelledOrExpired() const {
+  if (IsCancelled()) {
+    return {PredictStatus::CANCELLED, "request cancelled by client"};
+  }
+  if (IsExpired()) {
+    return {PredictStatus::DEADLINE_EXCEEDED, "request deadline exceeded before execution"};
+  }
+  return {PredictStatus::OK};
 }
 
 std::string TimeState::ToString() const {

@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "model/predict_status.h"
@@ -35,10 +36,14 @@ struct BatchQueueOptions {
   std::vector<uint32_t> allowed_batch_sizes;
   bool pad_variable_length_inputs{false};
   bool enable_large_batch_splitting{false};
+  bool enable_adaptive_batching{false};
+  uint32_t min_batch_timeout_micros{0};
+  std::vector<uint32_t> length_buckets;
   std::string model_name;
 
   static BatchQueueOptions FromConfig(const BatchConfig& config, const std::string& model_name = "");
   uint32_t SelectPaddedBatchSize(size_t actual_batch_size) const;
+  size_t SelectLengthBucket(size_t max_seq_len) const;
 };
 
 struct BatchTask {
@@ -46,6 +51,7 @@ struct BatchTask {
   std::promise<PredictStatus> promise;
   std::function<void(PredictStatus)> on_complete;
   size_t size{0};
+  size_t length_bucket{0};
   std::shared_ptr<IServable> servable;
   int64_t enqueue_unix_us{0};
 
@@ -57,6 +63,7 @@ using BatchTaskPtr = std::shared_ptr<BatchTask>;
 struct BatchTaskGroup {
   std::chrono::steady_clock::time_point earliest_enqueue_time{};
   size_t item_size{0};
+  size_t length_bucket{0};
   bool closed{false};
   std::vector<BatchTaskPtr> task_list;
 };
@@ -65,6 +72,8 @@ using BatchTaskGroupPtr = std::shared_ptr<BatchTaskGroup>;
 using BatchMetricsCallback = std::function<void(const std::string& model_name,
                                                 size_t batch_size,
                                                 double avg_queue_wait_us)>;
+using BatchShedCallback = std::function<void(const std::string& model_name,
+                                             const std::string& reason)>;
 
 class ServableQueue {
  public:
@@ -86,13 +95,20 @@ class ServableQueue {
   void Stop();
   bool IsDrained() const;
   void AbortAll(const PredictStatus& status);
+  uint32_t EffectiveTimeoutMicros() const;
+  void RecordBatchExecuted(size_t actual_batch_size);
 
   const BatchQueueOptions& Options() const { return options_; }
 
  private:
+  size_t TotalQueuedBatchesLocked() const;
+  uint32_t EffectiveTimeoutMicrosLocked() const;
+
   BatchQueueOptions options_;
   mutable std::mutex mutex_;
-  std::deque<BatchTaskGroupPtr> batches_;
+  std::deque<BatchTaskGroupPtr> ready_batches_;
+  std::unordered_map<size_t, BatchTaskGroupPtr> open_by_bucket_;
+  double ewma_fill_ratio_{0.5};
   bool closing_{false};
 };
 
@@ -101,7 +117,8 @@ using ServableQueuePtr = std::shared_ptr<ServableQueue>;
 class SharedBatchScheduler {
  public:
   explicit SharedBatchScheduler(const BatchConfig& config,
-                                BatchMetricsCallback metrics_callback = nullptr);
+                                BatchMetricsCallback metrics_callback = nullptr,
+                                BatchShedCallback shed_callback = nullptr);
   ~SharedBatchScheduler();
 
   ServableQueuePtr AddQueue(const BatchQueueOptions& options);
@@ -119,6 +136,7 @@ class SharedBatchScheduler {
 
   BatchQueueOptions default_options_;
   BatchMetricsCallback metrics_callback_;
+  BatchShedCallback shed_callback_;
   std::mutex mutex_;
   std::condition_variable cv_;
   std::vector<ServableQueuePtr> queues_;

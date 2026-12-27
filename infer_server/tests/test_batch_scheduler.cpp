@@ -280,3 +280,65 @@ BOOST_AUTO_TEST_CASE(async_predict_and_large_split) {
 
   scheduler->Stop();
 }
+
+BOOST_AUTO_TEST_CASE(deadline_shedding_and_cancellation) {
+  torch::serving::BatchConfig cfg;
+  cfg.set_enable(true);
+  cfg.set_max_batch_size(2);
+  cfg.set_batch_timeout_micros(50000);
+  cfg.set_max_enqueued_batches(8);
+  cfg.set_num_batch_threads(1);
+
+  std::atomic<int> shed_count{0};
+  auto scheduler = std::make_shared<torch::serving::SharedBatchScheduler>(
+      cfg, nullptr, [&](const std::string&, const std::string&) { ++shed_count; });
+  auto opts = torch::serving::BatchQueueOptions::FromConfig(cfg, "mock");
+  auto queue = scheduler->AddQueue(opts);
+  auto mock = std::make_shared<MockServable>();
+  torch::serving::BatchServable batch_servable(mock, scheduler, queue);
+
+  // Already expired request must be shed immediately without running PredictBatch.
+  auto req = MakeRequest(1, 1.0f);
+  inference::ModelInferResponse resp;
+  auto expired_ctx = torch::serving::PredictContext::Acquire(&req, &resp);
+  expired_ctx->SetDeadline(std::chrono::system_clock::now() - std::chrono::milliseconds(10));
+  auto st_exp = batch_servable.Predict(expired_ctx);
+  BOOST_CHECK_EQUAL(st_exp.Code(), torch::serving::PredictStatus::DEADLINE_EXCEEDED);
+
+  // Cancelled request must be shed immediately.
+  inference::ModelInferResponse resp2;
+  auto cancelled_ctx = torch::serving::PredictContext::Acquire(&req, &resp2);
+  cancelled_ctx->MarkCancelled();
+  auto st_cancel = batch_servable.Predict(cancelled_ctx);
+  BOOST_CHECK_EQUAL(st_cancel.Code(), torch::serving::PredictStatus::CANCELLED);
+
+  BOOST_CHECK(mock->GetRecordedBatchSizes().empty());
+  scheduler->Stop();
+}
+
+BOOST_AUTO_TEST_CASE(sequence_length_bucketing_and_adaptive_timeout) {
+  torch::serving::BatchConfig cfg;
+  cfg.set_enable(true);
+  cfg.set_max_batch_size(4);
+  cfg.set_batch_timeout_micros(20000);
+  cfg.set_min_batch_timeout_micros(1000);
+  cfg.set_enable_adaptive_batching(true);
+  cfg.set_max_enqueued_batches(8);
+  cfg.set_num_batch_threads(1);
+  cfg.add_length_buckets(4);
+  cfg.add_length_buckets(16);
+
+  auto opts = torch::serving::BatchQueueOptions::FromConfig(cfg, "mock");
+  BOOST_CHECK_EQUAL(opts.SelectLengthBucket(2), 4u);
+  BOOST_CHECK_EQUAL(opts.SelectLengthBucket(4), 4u);
+  BOOST_CHECK_EQUAL(opts.SelectLengthBucket(10), 16u);
+  BOOST_CHECK_GT(opts.SelectLengthBucket(64), 16u);
+
+  torch::serving::ServableQueue queue(opts);
+  const uint32_t initial_timeout = queue.EffectiveTimeoutMicros();
+  BOOST_CHECK_GE(initial_timeout, 1000u);
+  BOOST_CHECK_LE(initial_timeout, 20000u);
+  queue.RecordBatchExecuted(4);
+  const uint32_t loaded_timeout = queue.EffectiveTimeoutMicros();
+  BOOST_CHECK_GE(loaded_timeout, initial_timeout);
+}

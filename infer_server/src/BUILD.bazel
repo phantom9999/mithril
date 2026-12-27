@@ -11,6 +11,7 @@ cc_library(
     name = "version_header",
     hdrs = [":gen_version_h"],
     includes = ["."],
+    linkopts = ["-ldl"],
     visibility = ["//visibility:public"],
 )
 
@@ -28,6 +29,7 @@ cc_library(
         "profile/profiler.cpp",
         "servables/aoti_servable.cpp",
         "servables/cuda_execution_context.cpp",
+        "servables/custom_op_registry.cpp",
         "servables/feature_checker.cpp",
         "servables/servable.cpp",
         "servables/tensor_utils.cpp",
@@ -56,6 +58,7 @@ cc_library(
         "profile/profiler.h",
         "servables/aoti_servable.h",
         "servables/cuda_execution_context.h",
+        "servables/custom_op_registry.h",
         "servables/feature_checker.h",
         "servables/servable.h",
         "servables/tensor_utils.h",
@@ -73,6 +76,7 @@ cc_library(
         "utils/stop_watch.h",
     ],
     includes = ["."],
+    linkopts = ["-ldl"],
     visibility = ["//visibility:public"],
     deps = [
         ":version_header",

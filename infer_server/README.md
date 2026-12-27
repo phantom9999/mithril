@@ -57,10 +57,19 @@ gRPC Client (KServe Predict V2 / ProfileService)
   - **模型仓库动态加载/卸载**：通过 `RepositoryModelLoad` / `RepositoryModelUnload` RPC 从 `model_repository_path` 按需注册加载或卸载释放内存。
   - **生命周期与失败重试**：维护 `START -> LOADING -> AVAILABLE -> UNLOADING -> END / DISABLED` 状态；失败版本达到 `max_load_retries` 后暂停重试，磁盘文件 `mtime` 变更后自动恢复重试。
   - **并行加载**：支持 `num_load_threads` 并行扫描与加载多模型，加快冷启动。
+- **外挂自定义 Kernel / Triton 算子插件**
+  - **C++/CUDA `.so` 插件 (`CustomOpRegistry`)**：通过 `--custom_op_libs`（CLI）、`torch_runtime_config.custom_op_libs`（全局）或 `model_configs.custom_op_libs`（模型级）动态 `dlopen(..., RTLD_NOW | RTLD_GLOBAL)`，自动按规范路径去重。参考插件见 [`example/custom_op/fused_scale_bias.cpp`](example/custom_op/fused_scale_bias.cpp) 与 [`example/custom_op/CMakeLists.txt`](example/custom_op/CMakeLists.txt)（基于 `TORCH_LIBRARY` 与 `c10::cuda::getCurrentCUDAStream()`，兼容多流与 CUDA Graph）。
+  - **Triton 算子融入 AOTI (`.pt2`)**：纯 C++ 服务无 Python 运行时，推荐通过 `@torch.library.triton_op` 将 `@triton.jit` 编译并打包进 `.pt2`，运行时零 Python 依赖即可直接执行并兼容 CUDA Graph。参考脚本见 [`example/custom_op/export_triton_aoti.py`](example/custom_op/export_triton_aoti.py)。
 - **事件驱动异步动态 Batching & 性能优化**
   - **gRPC Async Callback API**：`KServeImpl` 基于 `GRPCInferenceService::CallbackService` 与 `ServerUnaryReactor`，请求在 Batch 等待与推理期间不阻塞 gRPC 线程。
+  - **Deadline 丢弃 & 取消感知**：透传 gRPC `deadline()` 与 `OnCancel()` 至 `PredictContext` / `BatchTask`，在入队前和出队推理前自动丢弃超时/已取消请求（返回 `DEADLINE_EXCEEDED` / `CANCELLED`），防止过载雪崩时浪费 GPU 算力。
+  - **自适应 Batch 超时 & 变长分桶**：支持 `enable_adaptive_batching` / `min_batch_timeout_micros`（低负载压低延迟，高负载放宽凑满 batch）以及 `length_buckets`（按输入最大变长维度分桶合批，减少无效 padding）。
   - **Zero-protobuf-merge**：直接在 Tensor 层完成批量合并与结果切片，避免中间 Protobuf 二次拷贝。
-  - **CUDA Stream 池 + CUDA Graph 缓存**：每个模型支持配置 `cuda_stream_pool_size` 与 `enable_cuda_graph` / `cuda_graph_warmup_iters`，内部全程使用 `c10::cuda::CUDAGuard` 绑定目标 GPU（多卡安全），配合 `allowed_batch_sizes` 固定档位捕获复用 CUDA Graph，失败自动回退 eager stream。
+  - **CUDA Stream 池 + 多槽位 CUDA Graph 缓存（预捕获 + 直拷 pinned host）**：
+    - 每个模型支持 `cuda_stream_pool_size`、`enable_cuda_graph`、`cuda_graph_warmup_iters` 与 `cuda_graph_pool_size`（同档位多槽位 `try_lock` 并行 replay，避免高并发串行）。
+    - 回放后直接将 `static_outputs` 异步拷入 `HostBufferPool` 的 pinned host tensor（**消除 GPU `t.clone()` 显存分配与 D2D 拷贝**）。
+    - 加载期自动为固定 shape 模型的 `allowed_batch_sizes` 档位预捕获 CUDA Graph（可用 `disable_cuda_graph_pre_capture` 关闭），消除首请求毛刺。
+    - 全程使用 `c10::cuda::CUDAGuard` 绑定目标 GPU（多卡安全），并在 `empty_cuda_cache_on_unload: true` 时在卸载旧版本后触发 `CUDACachingAllocator::emptyCache()`。
   - **jemalloc + 对象池 + Host Buffer 池**：
     - `ObjectPool<PredictContext>`、`ObjectPool<BatchTask>` 复用请求上下文与任务对象。
     - `HostBufferPool`（4 KB ~ 64 MB 2^k 分桶，可配置 `host_buffer_pool_max_bytes`）复用 64B 对齐 CPU 内存或 CUDA pinned memory。
@@ -263,8 +272,15 @@ jeprof --show_bytes --svg --base=/tmp/infer_profiles/base.heap \
 | `service_latency_us` | Summary | `service` | gRPC 接口端到端耗时（微秒） |
 | `model_latency_us` | Summary | `model` | 模型推理请求耗时（微秒，支持动态新增模型） |
 | `infer_requests_total` | Counter | `model`, `status` | 推理请求计数（`OK` / `NOT_FOUND` / `ERROR`） |
+| `infer_shed_requests_total` | Counter | `model`, `reason` | 被丢弃/拒绝请求计数（`deadline_exceeded` / `cancelled` / `queue_full`） |
+| `cuda_graph_events_total` | Counter | `model`, `event` | CUDA Graph 缓存事件（`hit` / `miss` / `capture` / `fallback`） |
+| `model_loaded_versions` | Gauge | `model` | 当前已加载模型版本数 |
 | `model_batch_size` | Summary | `model` | 实际执行批次大小 |
 | `model_queue_wait_us` | Summary | `model` | Batch 队列平均等待耗时（微秒） |
+| `host_buffer_pool_cached_bytes` | Gauge | - | `HostBufferPool` 当前缓存字节数 |
+| `host_buffer_pool_ops_total` | Gauge | `result` | `HostBufferPool` 累计命中/未命中次数（`hit` / `miss`） |
+| `cuda_memory_allocated_bytes` | Gauge | `device` | CUDA CachingAllocator 当前已分配显存字节数 |
+| `cuda_memory_reserved_bytes` | Gauge | `device` | CUDA CachingAllocator 当前已预留显存字节数 |
 
 ## 源码目录结构
 
