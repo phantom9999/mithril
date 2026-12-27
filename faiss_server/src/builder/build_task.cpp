@@ -1,215 +1,372 @@
-#include "build_task.h"
+#include "builder/build_task.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <exception>
 #include <fstream>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <random>
+#include <unordered_set>
 
 #include <absl/strings/str_cat.h>
+#include <boost/filesystem.hpp>
+#include <boost/system/error_code.hpp>
 #include <faiss/Index.h>
-#include <faiss/index_io.h>
+#include <faiss/MetricType.h>
 #include <faiss/index_factory.h>
+#include <faiss/index_io.h>
 #include <glog/logging.h>
-#include <google/protobuf/io/zero_copy_stream_impl.h>
-#include <google/protobuf/text_format.h>
 
 #include "source.pb.h"
 
-#include "common/path.h"
+#include "common/config_loader.h"
 #include "common/constants.h"
+#include "common/path.h"
 #include "common/timer.h"
+#include "common/vector_utils.h"
 
+namespace {
 
-BuildTask::BuildTask(const proto::TaskConfig &task_config, const std::string& output_path): task_config_(task_config), output_path_(output_path) {
-  for (const auto& entry : index_type_names) {
-    this->type_to_keys_[entry.first] = entry.second;
+constexpr uint64_t kMaxRecordBytes = 64ULL * 1024ULL * 1024ULL;
+constexpr size_t kAddBatchSize = 100000;
+
+class TempDirGuard {
+ public:
+  explicit TempDirGuard(std::string path) : path_(std::move(path)) {}
+
+  ~TempDirGuard() {
+    if (armed_ && !path_.empty()) {
+      boost::system::error_code ec;
+      boost::filesystem::remove_all(path_, ec);
+      if (ec) {
+        LOG(WARNING) << "cleanup temp dir failed: " << path_ << ", err: " << ec.message();
+      }
+    }
+  }
+
+  void Disarm() { armed_ = false; }
+
+ private:
+  std::string path_;
+  bool armed_{true};
+};
+
+faiss::MetricType ToFaissMetric(proto::MetricType metric) {
+  switch (metric) {
+    case proto::METRIC_INNER_PRODUCT:
+    case proto::METRIC_COSINE:
+      return faiss::METRIC_INNER_PRODUCT;
+    case proto::METRIC_L2:
+    default:
+      return faiss::METRIC_L2;
   }
 }
 
+std::vector<float> SampleVectors(const float* data, size_t total, size_t dim, size_t sample_size) {
+  std::vector<size_t> indices(total);
+  std::iota(indices.begin(), indices.end(), 0);
+  std::mt19937_64 rng{std::random_device{}()};
+  for (size_t i = 0; i < sample_size; ++i) {
+    std::uniform_int_distribution<size_t> dist(i, total - 1);
+    std::swap(indices[i], indices[dist(rng)]);
+  }
+
+  std::vector<float> sample_buf(sample_size * dim);
+  for (size_t i = 0; i < sample_size; ++i) {
+    const float* src = data + indices[i] * dim;
+    float* dst = sample_buf.data() + i * dim;
+    std::copy(src, src + dim, dst);
+  }
+  return sample_buf;
+}
+
+}  // namespace
+
+BuildTask::BuildTask(const proto::TaskConfig& task_config, const std::string& output_path)
+    : task_config_(task_config), output_path_(output_path) {}
+
 bool BuildTask::BuildIndex() {
-  std::string model_name = proto::Constants::ModelName_Name(task_config_.model_name());
-  std::string model_dir = GenTimePath(output_path_, model_name);
-  if (!MkdirIfNotExist(model_dir)) {
-    LOG(WARNING) << "mkdir error " << model_dir;
+  const std::string& model_name = task_config_.model_name();
+  if (!IsSafeName(model_name)) {
+    LOG(WARNING) << "invalid model_name: " << model_name;
+    return false;
+  }
+  if (task_config_.indexes().empty()) {
+    LOG(WARNING) << "no indexes configured for model: " << model_name;
     return false;
   }
 
-  std::string source_file = absl::StrCat(task_config_.input_path(), "/", kSourceFileName, kSourceBinarySuffix);
-  std::string ids_file = absl::StrCat(model_dir, "/", kFaissIdsName);
+  const std::string model_root = absl::StrCat(output_path_, "/", model_name);
+  if (!MkdirIfNotExist(model_root)) {
+    LOG(WARNING) << "mkdir error " << model_root;
+    return false;
+  }
+
+  uint64_t version = GenTimeVersion();
+  std::string final_dir = GenVersionDir(output_path_, model_name, version);
+  boost::system::error_code ec;
+  while (boost::filesystem::exists(final_dir, ec)) {
+    ++version;
+    final_dir = GenVersionDir(output_path_, model_name, version);
+  }
+
+  const std::string tmp_dir = GenTempVersionDir(output_path_, model_name, version);
+  if (!MkdirIfNotExist(tmp_dir)) {
+    LOG(WARNING) << "mkdir temp dir error " << tmp_dir;
+    return false;
+  }
+  TempDirGuard cleanup_guard(tmp_dir);
+
+  const std::string source_file = absl::StrCat(task_config_.input_path(), "/", kSourceFileName, kSourceBinarySuffix);
+  const std::string ids_file = absl::StrCat(tmp_dir, "/", kFaissIdsName);
 
   Timer timer;
   if (!ReadBinary(source_file)) {
-    LOG(WARNING) << "read source error";
+    LOG(WARNING) << "read source error: " << source_file;
     return false;
   }
 
   if (!WriteIds(ids_file)) {
-    LOG(WARNING) << "write idsfile error";
+    LOG(WARNING) << "write ids file error: " << ids_file;
     return false;
   }
 
-  if (!WriteMultiIndex(model_dir, {task_config_.index_types().begin(), task_config_.index_types().end()})) {
-    LOG(WARNING) << "write index error";
+  proto::VersionManifest manifest;
+  manifest.set_model_name(model_name);
+  manifest.set_version(version);
+  manifest.set_ids_file(kFaissIdsName);
+  manifest.set_length(length_);
+  manifest.set_dim(dim_);
+
+  if (!WriteMultiIndex(tmp_dir, &manifest)) {
+    LOG(WARNING) << "write index error for model: " << model_name;
     return false;
   }
-  LOG(INFO) << "build " << model_name << " success with <" << this->length_ << "," << this->dim_
-    << ">, cost: " << timer.MsCost() << "ms";
+
+  const std::string manifest_file = absl::StrCat(tmp_dir, "/", kManifestFileName);
+  if (!ConfigLoader::SavePb(manifest_file, manifest)) {
+    LOG(WARNING) << "write manifest error: " << manifest_file;
+    return false;
+  }
+
+  if (!AtomicRenameDir(tmp_dir, final_dir)) {
+    LOG(WARNING) << "atomic rename failed from " << tmp_dir << " to " << final_dir;
+    return false;
+  }
+  cleanup_guard.Disarm();
+
+  LOG(INFO) << "build " << model_name << " version " << version << " success with <" << length_ << "," << dim_
+            << ">, cost: " << timer.MsCost() << "ms";
   return true;
 }
 
-/*bool BuildTask::ReadBinaryStream(const std::string &path) {
-  // 似乎有bug
+bool BuildTask::ReadBinary(const std::string& path) {
   std::ifstream reader(path, std::ios::binary);
   if (!reader.is_open()) {
     LOG(WARNING) << "open " << path << " error";
     return false;
   }
-  // 读取meta
-  google::protobuf::io::IstreamInputStream istream_input_stream(&reader);
-  google::protobuf::io::CodedInputStream coded_input_stream(&istream_input_stream);
 
-  {
-    uint64_t meta_len{0};
-    if (!coded_input_stream.ReadVarint64(&meta_len) || meta_len == 0) {
-      LOG(WARNING) << "meta len error";
-      return false;
-    }
-    std::string buffer;
-    proto::SourceMeta source_meta;
-    if (!coded_input_stream.ReadString(&buffer, meta_len) || !source_meta.ParseFromString(buffer)) {
-      LOG(WARNING) << "meta parse error " << meta_len;
-      return false;
-    }
-    this->dim_ = source_meta.dim();
-    this->length_ = source_meta.length();
-  }
-
-  this->labels_.reserve(this->length_);
-  this->matrix_.reserve(this->length_ * this->dim_);
-  for (int i=0;i<length_; ++i) {
-    uint64_t len{0};
-    if (!coded_input_stream.ReadVarint64(&len) || len == 0) {
-      LOG(WARNING) << "read len error";
-      break;
-    }
-    std::string buffer;
-    proto::Source source;
-    if (!coded_input_stream.ReadString(&buffer, len)) {
-      LOG(WARNING) << "read data error, size: " << len;
-      continue;
-    }
-    if (!source.ParseFromString(buffer)) {
-      LOG(WARNING) << "parse buffer error";
-      continue;
-    }
-    if (source.vec_size() != this->dim_) {
-      LOG(WARNING) << "source dim error: <" << source.vec_size() << "," << dim_ << ">";
-      continue;
-    }
-
-    this->labels_.push_back(source.label());
-    this->matrix_.insert(matrix_.end(), source.vec().begin(), source.vec().end());
-  }
-  this->length_ = this->labels_.size();
-  LOG(INFO) << "read from " << path << "get " << this->length_ << " with dim " << this->dim_;
-
-  return true;
-}*/
-
-bool BuildTask::ReadBinary(const std::string &path) {
-  std::ifstream reader(path, std::ios::binary);
-  if (!reader.is_open()) {
-    LOG(WARNING) << "open " << path << " error";
-    return false;
-  }
   std::string buffer;
-  buffer.resize(1024*1024);
-  uint64_t len{0};
-  {
-    reader.read((char*)&len, sizeof(uint64_t));
-    if (len == 0) {
-      LOG(WARNING) << "meta len error";
-      return false;
-    }
-    reader.read(buffer.data(), len);
-    proto::SourceMeta source_meta;
-    if (!source_meta.ParseFromArray(buffer.c_str(), len)) {
-      LOG(WARNING) << "meta parse error ,size: " << len;
-      return false;
-    }
-    this->dim_ = source_meta.dim();
-    this->length_ = source_meta.length();
-  }
-  this->labels_.reserve(this->length_);
-  this->matrix_.reserve(this->length_ * this->dim_);
+  buffer.resize(1024 * 1024);
 
-  for (int i=0;i<length_ && !reader.eof(); ++i) {
-    reader.read((char*)&len, sizeof(uint64_t));
+  uint64_t len = 0;
+  if (!reader.read(reinterpret_cast<char*>(&len), sizeof(uint64_t))) {
+    LOG(WARNING) << "read meta len error from " << path;
+    return false;
+  }
+  if (len == 0 || len > kMaxRecordBytes) {
+    LOG(WARNING) << "invalid meta len: " << len;
+    return false;
+  }
+  if (buffer.size() < len) {
+    buffer.resize(len);
+  }
+  if (!reader.read(buffer.data(), static_cast<std::streamsize>(len))) {
+    LOG(WARNING) << "read meta payload error, expected len: " << len;
+    return false;
+  }
+
+  proto::SourceMeta source_meta;
+  if (!source_meta.ParseFromArray(buffer.data(), static_cast<int>(len))) {
+    LOG(WARNING) << "meta parse error, size: " << len;
+    return false;
+  }
+  dim_ = source_meta.dim();
+  const size_t expected_length = static_cast<size_t>(source_meta.length());
+  if (dim_ == 0 || expected_length == 0) {
+    LOG(WARNING) << "invalid meta dim=" << dim_ << ", length=" << expected_length;
+    return false;
+  }
+  if (expected_length > std::numeric_limits<size_t>::max() / static_cast<size_t>(dim_)) {
+    LOG(WARNING) << "matrix size overflow: length=" << expected_length << ", dim=" << dim_;
+    return false;
+  }
+
+  labels_.clear();
+  matrix_.clear();
+  labels_.reserve(expected_length);
+  matrix_.reserve(expected_length * static_cast<size_t>(dim_));
+
+  for (size_t i = 0; i < expected_length; ++i) {
+    if (!reader.read(reinterpret_cast<char*>(&len), sizeof(uint64_t))) {
+      if (reader.eof()) {
+        LOG(INFO) << "reached EOF after " << labels_.size() << " records (expected " << expected_length << ")";
+      } else {
+        LOG(WARNING) << "read record len failed at index " << i;
+      }
+      break;
+    }
     if (len == 0) {
       break;
     }
-    buffer.clear();
-    reader.read(buffer.data(), len);
+    if (len > kMaxRecordBytes) {
+      LOG(WARNING) << "record len exceeds limit: " << len << " at index " << i;
+      return false;
+    }
+    if (buffer.size() < len) {
+      buffer.resize(len);
+    }
+    if (!reader.read(buffer.data(), static_cast<std::streamsize>(len))) {
+      LOG(WARNING) << "truncated record at index " << i << ", expected len: " << len;
+      return false;
+    }
 
     proto::Source source;
-    if (!source.ParseFromArray(buffer.c_str(), len)) {
-      LOG(WARNING) << "parse buffer error";
+    if (!source.ParseFromArray(buffer.data(), static_cast<int>(len))) {
+      LOG(WARNING) << "parse record error at index " << i;
       continue;
     }
-    if (source.vec_size() != this->dim_) {
-      LOG(WARNING) << "source dim error: <" << source.vec_size() << "," << dim_ << ">";
+    if (static_cast<uint32_t>(source.vec_size()) != dim_) {
+      LOG(WARNING) << "source dim error at index " << i << ": <" << source.vec_size() << "," << dim_ << ">";
       continue;
     }
 
-    this->labels_.push_back(source.label());
-    this->matrix_.insert(matrix_.end(), source.vec().begin(), source.vec().end());
+    labels_.push_back(std::move(*source.mutable_label()));
+    matrix_.insert(matrix_.end(), source.vec().begin(), source.vec().end());
   }
-  this->length_ = this->labels_.size();
-  LOG(INFO) << "read from " << path << " get " << this->length_ << " with dim " << this->dim_;
 
+  length_ = labels_.size();
+  if (length_ == 0) {
+    LOG(WARNING) << "no valid records loaded from " << path;
+    return false;
+  }
+  LOG(INFO) << "read from " << path << " get " << length_ << " with dim " << dim_;
   return true;
 }
 
-bool BuildTask::WriteIds(const std::string &path) {
-  std::ofstream writer(path);
+bool BuildTask::WriteIds(const std::string& path) {
+  std::ofstream writer(path, std::ios::out | std::ios::trunc);
   if (!writer.is_open()) {
     LOG(WARNING) << "open " << path << " error";
     return false;
   }
-  for (const auto& label : this->labels_) {
+  for (const auto& label : labels_) {
     writer << label << "\n";
   }
+  writer.flush();
+  bool ok = writer.good();
   writer.close();
-  return true;
+  return ok;
 }
 
+bool BuildTask::WriteMultiIndex(const std::string& model_dir, proto::VersionManifest* manifest) {
+  if (manifest == nullptr) {
+    return false;
+  }
 
-bool BuildTask::WriteMultiIndex(const std::string &model_dir, const std::vector<int>& index_types) {
-  for (const auto& number : index_types) {
-    if (!proto::Constants::IndexType_IsValid(number)) {
-      continue;
+  std::vector<float> normalized_matrix;
+  bool normalized_ready = false;
+  std::unordered_set<std::string> seen_names;
+
+  for (const auto& spec : task_config_.indexes()) {
+    const std::string& index_name = spec.index_name();
+    if (!IsSafeName(index_name)) {
+      LOG(WARNING) << "invalid index_name: " << index_name;
+      return false;
     }
-    auto index_type = static_cast<proto::Constants::IndexType>(number);
-    auto type_it = this->type_to_keys_.find(index_type);
-    if (type_it == type_to_keys_.end()) {
-      continue;
+    if (!seen_names.insert(index_name).second) {
+      LOG(WARNING) << "duplicate index_name in task: " << index_name;
+      return false;
     }
+
+    const std::string factory_desc = ResolveFactoryDesc(index_name, spec.factory_desc());
+    const faiss::MetricType faiss_metric = ToFaissMetric(spec.metric_type());
+
+    const float* data_ptr = matrix_.data();
+    if (spec.metric_type() == proto::METRIC_COSINE) {
+      if (!normalized_ready) {
+        normalized_matrix = matrix_;
+        NormalizeL2(normalized_matrix.data(), length_, dim_);
+        normalized_ready = true;
+      }
+      data_ptr = normalized_matrix.data();
+    }
+
     std::unique_ptr<faiss::Index> index;
     try {
-      index.reset(faiss::index_factory(dim_, type_it->second.c_str()));
-    } catch (std::exception& e) {
-      LOG(WARNING) << "build " << type_it->second << " error";
+      index.reset(faiss::index_factory(static_cast<int>(dim_), factory_desc.c_str(), faiss_metric));
+    } catch (const std::exception& e) {
+      LOG(WARNING) << "create index " << index_name << " (" << factory_desc << ") error: " << e.what();
       return false;
     }
     if (index == nullptr) {
-      LOG(WARNING) << "build " << type_it->second << " error";
+      LOG(WARNING) << "create index " << index_name << " (" << factory_desc << ") returned null";
       return false;
     }
-    index->train(length_, matrix_.data());
-    index->add(this->length_, this->matrix_.data());
-    std::string file_path = absl::StrCat(model_dir, "/", GetIndexFileName(index_type));
+
+    uint64_t train_ms = 0;
+    uint64_t add_ms = 0;
+    uint64_t write_ms = 0;
+
     try {
-      faiss::write_index(index.get(), file_path.c_str());
-    } catch (std::exception& e) {
-      LOG(WARNING) << "write " << file_path << " error " << e.what();
+      if (!index->is_trained) {
+        Timer train_timer;
+        const size_t sample_size = static_cast<size_t>(spec.train_sample_size());
+        if (sample_size > 0 && sample_size < length_) {
+          std::vector<float> train_buf = SampleVectors(data_ptr, length_, dim_, sample_size);
+          index->train(static_cast<faiss::idx_t>(sample_size), train_buf.data());
+        } else {
+          index->train(static_cast<faiss::idx_t>(length_), data_ptr);
+        }
+        train_ms = train_timer.MsCost();
+      }
+
+      Timer add_timer;
+      for (size_t offset = 0; offset < length_; offset += kAddBatchSize) {
+        const size_t batch = std::min(kAddBatchSize, length_ - offset);
+        index->add(static_cast<faiss::idx_t>(batch), data_ptr + offset * static_cast<size_t>(dim_));
+      }
+      add_ms = add_timer.MsCost();
+    } catch (const std::exception& e) {
+      LOG(WARNING) << "train/add index " << index_name << " (" << factory_desc << ") error: " << e.what();
       return false;
     }
+
+    const std::string file_name = GetIndexFileName(index_name);
+    const std::string file_path = absl::StrCat(model_dir, "/", file_name);
+    try {
+      Timer write_timer;
+      faiss::write_index(index.get(), file_path.c_str());
+      write_ms = write_timer.MsCost();
+    } catch (const std::exception& e) {
+      LOG(WARNING) << "write " << file_path << " error: " << e.what();
+      return false;
+    }
+
+    auto* meta = manifest->add_indexes();
+    meta->set_index_name(index_name);
+    meta->set_file_name(file_name);
+    meta->set_factory_desc(factory_desc);
+    meta->set_metric_type(spec.metric_type());
+    meta->set_dim(dim_);
+    meta->set_ntotal(static_cast<uint64_t>(index->ntotal));
+
+    LOG(INFO) << "built index " << index_name << " (" << factory_desc << ") metric="
+              << proto::MetricType_Name(spec.metric_type()) << " ntotal=" << index->ntotal
+              << " train=" << train_ms << "ms add=" << add_ms << "ms write=" << write_ms << "ms";
   }
 
   return true;

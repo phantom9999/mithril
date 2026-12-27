@@ -2,6 +2,11 @@ cmake_minimum_required(VERSION 3.21)
 project(faiss_server)
 
 set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Choose the type of build." FORCE)
+endif()
 
 find_package(protobuf REQUIRED)
 find_package(gflags REQUIRED)
@@ -38,11 +43,16 @@ protobuf_generate(TARGET faiss_proto LANGUAGE grpc APPEND_PATH . GENERATE_EXTENS
 
 target_link_libraries(faiss_proto protobuf::libprotobuf)
 
-
 aux_source_directory(src/common CONFIG_SRC)
 add_library(common ${CONFIG_SRC})
 
-target_link_libraries(common Boost::filesystem absl::strings)
+target_link_libraries(common
+    faiss_proto
+    Boost::filesystem
+    absl::strings
+    glog::glog
+    protobuf::libprotobuf
+)
 
 aux_source_directory(src/builder BUILDER_SRC)
 add_executable(faiss_builder ${BUILDER_SRC})
@@ -82,10 +92,16 @@ target_link_libraries(
     faiss
 )
 
+if(OpenMP_CXX_FOUND)
+  target_link_libraries(faiss_builder OpenMP::OpenMP_CXX)
+  target_link_libraries(faiss_server OpenMP::OpenMP_CXX)
+endif()
+
 target_link_libraries(
     client
     faiss_proto
     gRPC::grpc++
     glog::glog
+    gflags
     protobuf::libprotobuf
 )

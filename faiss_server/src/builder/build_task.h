@@ -1,5 +1,10 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
 #include "builder_config.pb.h"
 #include "index_constants.pb.h"
 
@@ -10,20 +15,17 @@ class BuildTask {
   bool BuildIndex();
 
  private:
-  // bool ReadBinaryStream(const std::string& path);
   bool ReadBinary(const std::string& path);
 
   bool WriteIds(const std::string& path);
-  bool WriteMultiIndex(const std::string& model_dir, const std::vector<int>& index_types);
+
+  bool WriteMultiIndex(const std::string& model_dir, proto::VersionManifest* manifest);
 
  private:
   proto::TaskConfig task_config_;
   std::string output_path_;
   uint32_t dim_{0};
-  uint32_t length_{0};
+  size_t length_{0};
   std::vector<std::string> labels_;
   std::vector<float> matrix_;
-  std::unordered_map<proto::Constants::IndexType, std::string> type_to_keys_;
 };
-
-

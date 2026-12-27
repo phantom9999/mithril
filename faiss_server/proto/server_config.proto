@@ -1,32 +1,30 @@
 syntax = "proto3";
 
-import "index_constants.proto";
-
 package proto;
 
-message ModelConfig {
-  enum IndexStrategy {
-    LoadALL = 0;
-    LoadNewest = 1;
-  }
+message IndexLoadOption {
+  string index_name = 1;
+  string search_params = 2;
+  bool use_mmap = 3;
+}
 
-  Constants.ModelName model_name = 1;
-  repeated Constants.IndexType index_types = 2;
-  IndexStrategy index_strategy = 3;
+message ModelConfig {
+  string model_name = 1;
+  repeated IndexLoadOption index_options = 2;
+  bool load_all_from_manifest = 3;
 }
 
 message IndexConfig {
   string index_path = 1;
   repeated ModelConfig model_config = 2;
+  uint32 reload_interval_sec = 3;
+  bool default_use_mmap = 4;
 }
-
 
 message ServerConfig {
-
   IndexConfig index_config = 2;
+  uint32 omp_threads = 3;
+  uint32 max_topk = 4;
+  uint32 max_query_size = 5;
+  uint32 max_message_size_mb = 6;
 }
-
-
-
-
-

@@ -1,45 +1,57 @@
 #pragma once
 
-#include <string>
-#include <vector>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <unordered_map>
+#include <vector>
 
 #include <boost/noncopyable.hpp>
 #include <boost/smart_ptr/atomic_shared_ptr.hpp>
+
 #include "server_config.pb.h"
-#include "index_constants.pb.h"
 
-#include "server/search_param.h"
 #include "server/index_wrapper.h"
-
-class ModelIndex : public boost::noncopyable {
- public:
-  boost::atomic_shared_ptr<IndexWrapper> index_;
-  std::atomic_uint64_t version_;
-};
+#include "server/search_param.h"
 
 class IndexManager {
  public:
+  IndexManager() = default;
+  ~IndexManager();
 
-  IndexManager();
-
-  bool Init(const proto::IndexConfig& index_config);
+  bool Init(const proto::IndexConfig& index_config, uint32_t max_topk, uint32_t max_query_size);
 
   bool Stop();
 
-  SearchStatus Search(const SearchParam& param, SearchResult* result);
+  SearchStatus Search(const SearchParam& param, SearchResult* result) const;
 
-  bool GetStatus(proto::Constants::ModelName model_name, uint64_t* version, std::vector<std::tuple<proto::Constants::IndexType, uint64_t, uint64_t>>* status);
+  void GetAllStatus(std::vector<ModelStatusInfo>* out) const;
+
+  bool HasAnyLoadedModel() const;
 
  private:
+  struct ModelSlot : private boost::noncopyable {
+    boost::atomic_shared_ptr<const IndexWrapper> index_;
+    proto::ModelConfig config_;
+    uint64_t last_failed_version_{0};
+  };
+
   void LoadModel();
 
  private:
-  std::vector<ModelIndex> mulit_index_;
-  std::vector<proto::ModelConfig> model_configs_;
+  std::unordered_map<std::string, std::unique_ptr<ModelSlot>> model_slots_;
   std::string index_path_;
-  std::thread worker_;
-  std::atomic_bool running_{true};
-};
+  uint32_t reload_interval_sec_{10};
+  bool default_use_mmap_{false};
+  uint32_t max_topk_{1000};
+  uint32_t max_query_size_{1024};
 
+  std::thread worker_;
+  std::mutex cv_mutex_;
+  std::condition_variable cv_;
+  std::atomic_bool running_{false};
+};

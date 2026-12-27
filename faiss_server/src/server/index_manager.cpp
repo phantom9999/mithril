@@ -1,109 +1,197 @@
-#include "index_manager.h"
-#include <sstream>
-#include <glog/logging.h>
-#include <glog/stl_logging.h>
-#include <boost/filesystem.hpp>
-#include <boost/system/error_code.hpp>
+#include "server/index_manager.h"
+
+#include <chrono>
+
 #include <absl/strings/numbers.h>
+#include <boost/filesystem.hpp>
 #include <boost/make_shared.hpp>
+#include <boost/system/error_code.hpp>
+#include <glog/logging.h>
 
-#include "server/server_flags.h"
-#include "common/timer.h"
 #include "common/constants.h"
+#include "common/path.h"
+#include "common/timer.h"
 
-IndexManager::IndexManager() : mulit_index_(proto::Constants::ModelName_ARRAYSIZE) {
-
+IndexManager::~IndexManager() {
+  Stop();
 }
 
-bool IndexManager::Init(const proto::IndexConfig& index_config) {
-  this->index_path_ = index_config.index_path();
-  this->model_configs_.insert(model_configs_.end(), index_config.model_config().begin(), index_config.model_config().end());
+bool IndexManager::Init(const proto::IndexConfig& index_config, uint32_t max_topk, uint32_t max_query_size) {
+  if (index_config.index_path().empty()) {
+    LOG(WARNING) << "index_path is empty";
+    return false;
+  }
+  if (index_config.model_config().empty()) {
+    LOG(WARNING) << "model_config is empty";
+    return false;
+  }
 
-  // 加载索引
+  index_path_ = index_config.index_path();
+  reload_interval_sec_ = index_config.reload_interval_sec() > 0 ? index_config.reload_interval_sec() : 10;
+  default_use_mmap_ = index_config.default_use_mmap();
+  max_topk_ = max_topk > 0 ? max_topk : 1000;
+  max_query_size_ = max_query_size > 0 ? max_query_size : 1024;
+
+  model_slots_.clear();
+  for (const auto& sub_config : index_config.model_config()) {
+    const std::string& model_name = sub_config.model_name();
+    if (!IsSafeName(model_name)) {
+      LOG(WARNING) << "invalid model_name in server config: " << model_name;
+      return false;
+    }
+    if (model_slots_.find(model_name) != model_slots_.end()) {
+      LOG(WARNING) << "duplicate model_name in server config: " << model_name;
+      return false;
+    }
+    auto slot = std::make_unique<ModelSlot>();
+    slot->config_ = sub_config;
+    model_slots_.emplace(model_name, std::move(slot));
+  }
+
   LoadModel();
-  this->worker_ = std::thread([this](){
-    while (this->running_.load()) {
+
+  running_.store(true);
+  worker_ = std::thread([this]() {
+    std::unique_lock<std::mutex> lock(cv_mutex_);
+    while (running_.load()) {
+      if (cv_.wait_for(lock, std::chrono::seconds(reload_interval_sec_), [this]() { return !running_.load(); })) {
+        break;
+      }
+      lock.unlock();
       LoadModel();
-      sleep(10);
+      lock.lock();
     }
   });
 
   return true;
 }
 
-SearchStatus IndexManager::Search(const SearchParam &param, SearchResult *result) {
-  auto& model_index = this->mulit_index_[param.model_name];
-  if (model_index.version_.load() == 0) {
+SearchStatus IndexManager::Search(const SearchParam& param, SearchResult* result) const {
+  if (result == nullptr) {
+    return SearchStatus::INVALID_PARAM;
+  }
+  auto it = model_slots_.find(param.model_name);
+  if (it == model_slots_.end()) {
     return SearchStatus::MODEL_NOT_FOUND;
   }
-  boost::shared_ptr<IndexWrapper> index = model_index.index_.load();
+  boost::shared_ptr<const IndexWrapper> index = it->second->index_.load();
   if (index == nullptr) {
     return SearchStatus::MODEL_NOT_FOUND;
   }
-  result->version = model_index.version_.load();
-  return index->Search(param, result);
+  result->owner = index;
+  return index->Search(param, max_topk_, max_query_size_, result);
 }
-void IndexManager::LoadModel() {
-  boost::filesystem::path index_dir(index_path_);
-  boost::system::error_code ec;
-  for (const auto& sub_config : model_configs_) {
-    std::string model_name = proto::Constants::ModelName_Name(sub_config.model_name());
-    auto model_dir = index_dir / model_name;
 
-    uint64_t new_version{0};
-    for (const auto &version_dir : boost::filesystem::directory_iterator(model_dir, ec)) {
-      if (!is_directory(version_dir, ec)) {
+void IndexManager::LoadModel() {
+  const boost::filesystem::path index_dir(index_path_);
+  boost::system::error_code ec;
+
+  for (auto& [model_name, slot] : model_slots_) {
+    const auto model_dir = index_dir / model_name;
+    ec.clear();
+    if (!boost::filesystem::is_directory(model_dir, ec) || ec) {
+      continue;
+    }
+
+    uint64_t new_version = 0;
+    ec.clear();
+    boost::filesystem::directory_iterator dir_it(model_dir, ec);
+    if (ec) {
+      LOG(WARNING) << "iterate dir failed: " << model_dir.string() << ", err: " << ec.message();
+      continue;
+    }
+    const boost::filesystem::directory_iterator dir_end;
+    for (; dir_it != dir_end; dir_it.increment(ec)) {
+      if (ec) {
+        LOG(WARNING) << "iterate entry failed under " << model_dir.string() << ", err: " << ec.message();
+        break;
+      }
+      const auto& entry_path = dir_it->path();
+      boost::system::error_code entry_ec;
+      if (!boost::filesystem::is_directory(entry_path, entry_ec) || entry_ec) {
         continue;
       }
-      uint64_t current_version{0};
-      std::string str_version = version_dir.path().filename().string();
-      if (!absl::SimpleAtoi(str_version, &current_version)) {
-        LOG(WARNING) << str_version << " is not number";
+      const std::string str_version = entry_path.filename().string();
+      if (str_version.empty() || str_version[0] == '.') {
         continue;
       }
-      if (current_version < new_version) {
+      uint64_t current_version = 0;
+      if (!absl::SimpleAtoi(str_version, &current_version) || current_version == 0) {
+        LOG(WARNING) << "skip non-numeric version dir: " << entry_path.string();
         continue;
       }
-      auto ids_file = version_dir / kFaissIdsName;
-      if (!boost::filesystem::is_regular_file(ids_file, ec)) {
+      if (current_version <= new_version) {
+        continue;
+      }
+      const auto manifest_file = entry_path / kManifestFileName;
+      if (!boost::filesystem::is_regular_file(manifest_file, entry_ec) || entry_ec) {
         continue;
       }
       new_version = current_version;
     }
 
-    auto &model_index = this->mulit_index_[sub_config.model_name()];
-    if (new_version <= model_index.version_.load()) {
+    if (new_version == 0) {
       continue;
     }
+
+    boost::shared_ptr<const IndexWrapper> current_index = slot->index_.load();
+    const uint64_t current_version = current_index ? current_index->version() : 0;
+    if (new_version <= current_version || new_version == slot->last_failed_version_) {
+      continue;
+    }
+
     auto new_index = boost::make_shared<IndexWrapper>();
-    auto version_path = model_dir / std::to_string(new_version);
+    const auto version_path = model_dir / std::to_string(new_version);
     Timer timer;
-    if (!new_index->Init(version_path.string())) {
+    if (!new_index->Init(version_path.string(), new_version, slot->config_, default_use_mmap_)) {
+      slot->last_failed_version_ = new_version;
+      LOG(WARNING) << "model " << model_name << " load version " << new_version << " failed, will skip until newer version";
       continue;
     }
-    {
-      auto old_index = model_index.index_.load();
-      model_index.version_.store(new_version);
-      model_index.index_.store(new_index);
+
+    slot->index_.store(new_index);
+    slot->last_failed_version_ = 0;
+    LOG(INFO) << "model " << model_name << " switched to version " << new_version << " cost " << timer.MsCost() << "ms";
+  }
+}
+
+void IndexManager::GetAllStatus(std::vector<ModelStatusInfo>* out) const {
+  if (out == nullptr) {
+    return;
+  }
+  out->clear();
+  out->reserve(model_slots_.size());
+  for (const auto& [model_name, slot] : model_slots_) {
+    boost::shared_ptr<const IndexWrapper> index = slot->index_.load();
+    if (index == nullptr) {
+      continue;
     }
-    LOG(INFO) << "model " << model_name << " add new version " << new_version << " cost " << timer.UsCost() << "us";
+    ModelStatusInfo info;
+    info.model_name = model_name;
+    info.version = index->version();
+    index->Status(&info.indexes);
+    out->push_back(std::move(info));
   }
 }
-bool IndexManager::GetStatus(const proto::Constants::ModelName model_name, uint64_t* version, std::vector<std::tuple<proto::Constants::IndexType, uint64_t, uint64_t>>* status) {
-  auto& model_index = mulit_index_[model_name];
-  if (model_index.version_.load() == 0) {
-    return false;
+
+bool IndexManager::HasAnyLoadedModel() const {
+  for (const auto& [model_name, slot] : model_slots_) {
+    (void)model_name;
+    if (slot->index_.load() != nullptr) {
+      return true;
+    }
   }
-  auto index = model_index.index_.load();
-  if (index == nullptr) {
-    return false;
-  }
-  *version = model_index.version_.load();
-  return index->Status(status);
-}
-bool IndexManager::Stop() {
-  this->running_.store(false);
-  this->worker_.join();
   return false;
 }
 
+bool IndexManager::Stop() {
+  {
+    std::lock_guard<std::mutex> lock(cv_mutex_);
+    running_.store(false);
+  }
+  cv_.notify_all();
+  if (worker_.joinable()) {
+    worker_.join();
+  }
+  return true;
+}

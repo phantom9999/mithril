@@ -1,8 +1,7 @@
 #pragma once
 
-#include <vector>
-#include <tuple>
-#include "index_constants.pb.h"
+#include <string>
+#include <unordered_map>
 
 constexpr char kSourceFileName[] = "database";
 constexpr char kQueryFileName[] = "query";
@@ -11,6 +10,10 @@ constexpr char kSourceFileSuffix[] = ".source.txt";
 constexpr char kSourceBinarySuffix[] = ".dat";
 constexpr char kFaissIndexSuffix[] = ".index";
 constexpr char kFaissIdsName[] = "ids.txt";
+constexpr char kManifestFileName[] = "manifest.pb_txt";
+constexpr char kDefaultIndexName[] = "DEFAULT";
+constexpr char kTempDirPrefix[] = ".tmp_";
 
-// <proto中索引类型名，faiss索引类型,文件后缀>
-extern const std::vector<std::pair<proto::Constants::IndexType, std::string>> index_type_names;
+const std::unordered_map<std::string, std::string>& GetDefaultIndexFactoryMap();
+
+std::string ResolveFactoryDesc(const std::string& index_name, const std::string& factory_desc);
