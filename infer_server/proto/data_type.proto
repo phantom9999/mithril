@@ -11,4 +11,6 @@ enum DataType {
   DT_FLOAT = 6;
   DT_DOUBLE = 7;
   DT_STRING = 8;
+  DT_FP16 = 9;
+  DT_BF16 = 10;
 }

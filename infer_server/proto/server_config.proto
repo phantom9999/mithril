@@ -4,6 +4,17 @@ import "batch_config.proto";
 
 package torch.serving;
 
+enum TorchBackend {
+  TORCH_BACKEND_AUTO = 0;
+  TORCH_BACKEND_TORCHSCRIPT = 1;
+  TORCH_BACKEND_AOTI = 2;
+}
+
+enum DeviceType {
+  DEVICE_CPU = 0;
+  DEVICE_CUDA = 1;
+}
+
 message ServableVersionPolicy {
   // Serve the latest versions (i.e. the ones with the highest version
   // numbers), among those found on disk.
@@ -34,26 +45,48 @@ message ServableVersionPolicy {
   }
 }
 
-message Define {
-  enum Platform {
-    UNKNOWN = 0;
-    TORCH = 1;
-    ONNX = 2;
-  }
-}
-
 message ModelConfig {
   string name = 1;
   string path = 2;
   ServableVersionPolicy policy = 3;
-  Define.Platform platform = 4;
+  TorchBackend backend = 4;
   bool use_batch = 5;
+  DeviceType device = 6;
+  int32 device_index = 7;
+  map<string, uint64> version_labels = 8;
+  BatchConfig batch_config = 9;
+  uint32 aoti_num_runners = 10;
+  bool aoti_run_single_threaded = 11;
+  string aoti_model_name = 12;
+  bool disable_optimize_for_inference = 13;
+  bool require_warmup = 14;
+  bool skip_success_file_check = 15;
+}
+
+message ModelConfigList {
+  repeated ModelConfig model_configs = 1;
 }
 
 message ModelManagerConfig {
-  repeated ModelConfig mode_configs = 1;
-  int64 interval = 2; // 秒
+  repeated ModelConfig model_configs = 1;
+  int64 poll_interval_sec = 2; // 秒
   BatchConfig batch_config = 3;
+  string model_config_file = 4;
+  int64 config_poll_interval_sec = 5; // 秒
+  string model_repository_path = 6;
+  uint32 num_load_threads = 7;
+  uint32 max_load_retries = 8;
+}
+
+message TorchRuntimeConfig {
+  int32 intra_op_threads = 1;
+  int32 inter_op_threads = 2;
+}
+
+message GrpcConfig {
+  int32 port = 1;
+  int32 max_receive_message_bytes = 2;
+  int32 max_send_message_bytes = 3;
 }
 
 message Quantile {
@@ -72,4 +105,6 @@ message ServerConfig {
   ModelManagerConfig model_manager_config = 1;
   int32 grpc_port = 2;
   MetricsConfig metrics_config = 3;
+  TorchRuntimeConfig torch_runtime_config = 4;
+  GrpcConfig grpc_config = 5;
 }

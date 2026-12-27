@@ -1,303 +1,587 @@
 #include "shared_batch_scheduler.h"
 
-#include <absl/time/time.h>
-#include <absl/time/clock.h>
-#include <absl/types/span.h>
+#include <algorithm>
+#include <cstring>
+#include <unordered_map>
+
+#include <glog/logging.h>
 
 #include "batch_config.pb.h"
-#include "model_spec.pb.h"
 #include "kserve_predict_v2.pb.h"
-
 #include "model/predict_context.h"
+#include "model_spec.pb.h"
 #include "servables/servable.h"
-#include "servables/torch_servable.h"
+#include "servables/tensor_utils.h"
+#include "utils/stop_watch.h"
 
 namespace torch::serving {
+namespace {
 
-void MergeRequest(const std::vector<const inference::ModelInferRequest*>& request_list, const inference::ModelSpec& spec, inference::ModelInferRequest* request) {
-  if (request_list.empty()) {
+template <typename T>
+void AppendRepeated(const google::protobuf::RepeatedField<T>& src,
+                    google::protobuf::RepeatedField<T>* dst) {
+  if (src.empty()) {
     return;
   }
-  auto& first = request_list[0];
+  const int old_size = dst->size();
+  const int add_size = src.size();
+  dst->Resize(old_size + add_size, static_cast<T>(0));
+  std::memcpy(dst->mutable_data() + old_size, src.data(), static_cast<size_t>(add_size) * sizeof(T));
+}
+
+template <typename T>
+void CopySliceToRepeated(const google::protobuf::RepeatedField<T>& src,
+                         size_t offset,
+                         size_t count,
+                         google::protobuf::RepeatedField<T>* dst) {
+  if (count == 0) {
+    return;
+  }
+  dst->Resize(static_cast<int>(count), static_cast<T>(0));
+  std::memcpy(dst->mutable_data(), src.data() + offset, count * sizeof(T));
+}
+
+}  // namespace
+
+BatchQueueOptions BatchQueueOptions::FromConfig(const BatchConfig& config, const std::string& model_name) {
+  BatchQueueOptions opts;
+  opts.max_batch_size = config.max_batch_size() > 0 ? config.max_batch_size() : 1;
+  opts.batch_timeout_micros = config.batch_timeout_micros();
+  opts.max_enqueued_batches = config.max_enqueued_batches() > 0 ? config.max_enqueued_batches() : 64;
+  opts.pad_variable_length_inputs = config.pad_variable_length_inputs();
+  opts.enable_large_batch_splitting = config.enable_large_batch_splitting();
+  opts.model_name = model_name;
+
+  opts.allowed_batch_sizes.reserve(config.allowed_batch_sizes_size());
+  for (int i = 0; i < config.allowed_batch_sizes_size(); ++i) {
+    const uint32_t sz = config.allowed_batch_sizes(i);
+    if (sz > 0) {
+      opts.allowed_batch_sizes.push_back(sz);
+    }
+  }
+  std::sort(opts.allowed_batch_sizes.begin(), opts.allowed_batch_sizes.end());
+  opts.allowed_batch_sizes.erase(
+      std::unique(opts.allowed_batch_sizes.begin(), opts.allowed_batch_sizes.end()),
+      opts.allowed_batch_sizes.end());
+  if (!opts.allowed_batch_sizes.empty() && opts.allowed_batch_sizes.back() > opts.max_batch_size) {
+    opts.max_batch_size = opts.allowed_batch_sizes.back();
+  }
+  return opts;
+}
+
+uint32_t BatchQueueOptions::SelectPaddedBatchSize(size_t actual_batch_size) const {
+  if (allowed_batch_sizes.empty()) {
+    return 0;
+  }
+  for (uint32_t allowed : allowed_batch_sizes) {
+    if (static_cast<size_t>(allowed) >= actual_batch_size) {
+      return allowed;
+    }
+  }
+  return 0;
+}
+
+void MergeRequest(const std::vector<const inference::ModelInferRequest*>& request_list,
+                  const inference::ModelSpec& spec,
+                  inference::ModelInferRequest* request) {
+  if (request_list.empty() || request == nullptr) {
+    return;
+  }
+  const auto* first = request_list[0];
   request->set_id(first->id());
   request->set_model_name(first->model_name());
+  if (first->version_choice_case() == inference::ModelInferRequest::kModelVersion) {
+    request->set_model_version(first->model_version());
+  }
+
   std::unordered_map<std::string, std::vector<const inference::ModelInferRequest::InferInputTensor*>> tensor_map;
-  for (const auto& sub_request : request_list) {
+  for (const auto* sub_request : request_list) {
     for (const auto& input : sub_request->inputs()) {
       tensor_map[input.name()].push_back(&input);
     }
   }
-  for (const auto& feature_spec : spec.feature_specs()) {
-    auto* merge_proto = request->add_inputs();
-    auto& proto_list = tensor_map[feature_spec.name()];
-    size_t shape_size = 0;
-    size_t item_size = 0;
 
-    for (const auto& proto : proto_list) {
-      size_t current = 1;
-      for (const auto& dim : proto->shape()) {
-        current *= dim;
-      }
-      shape_size += current;
-      item_size += proto->shape(0);
+  for (const auto& feature_spec : spec.feature_specs()) {
+    auto it = tensor_map.find(feature_spec.name());
+    if (it == tensor_map.end() || it->second.empty()) {
+      continue;
     }
+    const auto& proto_list = it->second;
+    auto* merge_proto = request->add_inputs();
+    merge_proto->set_name(feature_spec.name());
+    merge_proto->set_datatype(feature_spec.dtype());
+
+    size_t total_elems = 0;
+    size_t total_items = 0;
+    for (const auto* proto : proto_list) {
+      if (proto->shape_size() == 0) {
+        continue;
+      }
+      size_t cur = 1;
+      for (int i = 0; i < proto->shape_size(); ++i) {
+        cur *= static_cast<size_t>(proto->shape(i));
+      }
+      total_elems += cur;
+      total_items += static_cast<size_t>(proto->shape(0));
+    }
+
     auto* content = merge_proto->mutable_contents();
     switch (feature_spec.dtype()) {
-      case inference::DT_FLOAT: {
-        content->mutable_fp32_contents()->Reserve(shape_size);
+      case inference::DT_BOOL:
+        content->mutable_bool_contents()->Reserve(static_cast<int>(total_elems));
         break;
-      }
-      case inference::DT_DOUBLE: {
-        content->mutable_fp64_contents()->Reserve(shape_size);
+      case inference::DT_FLOAT:
+        content->mutable_fp32_contents()->Reserve(static_cast<int>(total_elems));
         break;
-      }
-      case inference::DT_INT32: {
-        content->mutable_int_contents()->Reserve(shape_size);
+      case inference::DT_DOUBLE:
+        content->mutable_fp64_contents()->Reserve(static_cast<int>(total_elems));
         break;
-      }
-      case inference::DT_UINT32: {
-        content->mutable_uint_contents()->Reserve(shape_size);
+      case inference::DT_INT32:
+        content->mutable_int_contents()->Reserve(static_cast<int>(total_elems));
         break;
-      }
-      case inference::DT_INT64: {
-        content->mutable_int64_contents()->Reserve(shape_size);
+      case inference::DT_UINT32:
+        content->mutable_uint_contents()->Reserve(static_cast<int>(total_elems));
         break;
-      }
-      case inference::DT_UINT64: {
-        content->mutable_uint64_contents()->Reserve(shape_size);
+      case inference::DT_INT64:
+        content->mutable_int64_contents()->Reserve(static_cast<int>(total_elems));
         break;
-      }
-      default: {
+      case inference::DT_UINT64:
+        content->mutable_uint64_contents()->Reserve(static_cast<int>(total_elems));
         break;
-      }
+      default:
+        break;
     }
-    for (const auto& proto : proto_list) {
-      auto& sub_content = proto->contents();
+
+    for (const auto* proto : proto_list) {
+      const auto& sub_content = proto->contents();
       switch (feature_spec.dtype()) {
-        case inference::DT_FLOAT: {
-          content->mutable_fp32_contents()->Add(sub_content.fp32_contents().begin(), sub_content.fp32_contents().end());
+        case inference::DT_BOOL:
+          AppendRepeated(sub_content.bool_contents(), content->mutable_bool_contents());
           break;
-        }
-        case inference::DT_DOUBLE: {
-          content->mutable_fp64_contents()->Add(sub_content.fp64_contents().begin(), sub_content.fp64_contents().end());
+        case inference::DT_FLOAT:
+          AppendRepeated(sub_content.fp32_contents(), content->mutable_fp32_contents());
           break;
-        }
-        case inference::DT_INT32: {
-          content->mutable_int_contents()->Add(sub_content.int_contents().begin(), sub_content.int_contents().end());
+        case inference::DT_DOUBLE:
+          AppendRepeated(sub_content.fp64_contents(), content->mutable_fp64_contents());
           break;
-        }
-        case inference::DT_UINT32: {
-          content->mutable_uint_contents()->Add(sub_content.uint_contents().begin(), sub_content.uint_contents().end());
+        case inference::DT_INT32:
+          AppendRepeated(sub_content.int_contents(), content->mutable_int_contents());
           break;
-        }
-        case inference::DT_INT64: {
-          content->mutable_int64_contents()->Add(sub_content.int64_contents().begin(), sub_content.int64_contents().end());
+        case inference::DT_UINT32:
+          AppendRepeated(sub_content.uint_contents(), content->mutable_uint_contents());
           break;
-        }
-        case inference::DT_UINT64: {
-          content->mutable_uint64_contents()->Add(sub_content.uint64_contents().begin(), sub_content.uint64_contents().end());
+        case inference::DT_INT64:
+          AppendRepeated(sub_content.int64_contents(), content->mutable_int64_contents());
           break;
-        }
-        default: {
+        case inference::DT_UINT64:
+          AppendRepeated(sub_content.uint64_contents(), content->mutable_uint64_contents());
           break;
-        }
+        default:
+          break;
       }
     }
-    merge_proto->set_datatype(feature_spec.dtype());
-    merge_proto->add_shape(item_size);
-    merge_proto->mutable_shape()->Add(feature_spec.shape().begin(), feature_spec.shape().end());
+
+    merge_proto->add_shape(static_cast<int64_t>(total_items));
+    for (int d = 1; d < proto_list[0]->shape_size(); ++d) {
+      merge_proto->add_shape(proto_list[0]->shape(d));
+    }
   }
 }
 
-void SplitResponse(const inference::ModelInferResponse& response, const std::vector<inference::ModelInferResponse*>& response_list, const std::vector<size_t>& item_size_list) {
-  for (const auto& merge_proto : response.outputs()) {
+void SplitResponse(const inference::ModelInferResponse& response,
+                   const std::vector<inference::ModelInferResponse*>& response_list,
+                   const std::vector<size_t>& item_size_list) {
+  if (response_list.size() != item_size_list.size()) {
+    return;
+  }
+
+  for (auto* sub_response : response_list) {
+    if (sub_response == nullptr) {
+      continue;
+    }
+    sub_response->set_model_name(response.model_name());
+    sub_response->set_model_version(response.model_version());
+  }
+
+  for (int out_idx = 0; out_idx < response.outputs_size(); ++out_idx) {
+    const auto& merge_proto = response.outputs(out_idx);
     if (merge_proto.shape_size() == 0) {
       continue;
     }
 
-    size_t shape_per_item = 1;
-    for (int i=1;i<merge_proto.shape_size();++i) {
-      shape_per_item *= merge_proto.shape(i);
+    size_t elems_per_item = 1;
+    for (int i = 1; i < merge_proto.shape_size(); ++i) {
+      elems_per_item *= static_cast<size_t>(merge_proto.shape(i));
     }
-    size_t data_index = 0;
-    for (size_t i=0; i<response_list.size(); ++i) {
-      auto& sub_response = response_list[i];
-      const auto& item_size = item_size_list[i];
+    const bool use_raw = response.raw_output_contents_size() == response.outputs_size();
+    const size_t elem_bytes = DataTypeByteSize(merge_proto.datatype());
+
+    size_t elem_offset = 0;
+    for (size_t i = 0; i < response_list.size(); ++i) {
+      auto* sub_response = response_list[i];
+      if (sub_response == nullptr) {
+        elem_offset += item_size_list[i] * elems_per_item;
+        continue;
+      }
+      const size_t item_size = item_size_list[i];
+      const size_t item_elems = item_size * elems_per_item;
+
       auto* proto = sub_response->add_outputs();
       proto->set_name(merge_proto.name());
-      size_t item_data_size = item_size * shape_per_item;
-      auto& merge_content = merge_proto.contents();
-      auto* sub_content = proto->mutable_contents();
-      switch (merge_proto.datatype()) {
-        case inference::DT_FLOAT: {
-          absl::Span<const float> data(merge_content.fp32_contents().data() + data_index, item_data_size);
-          sub_content->mutable_fp32_contents()->Add(data.begin(), data.end());
-          break;
+      proto->set_datatype(merge_proto.datatype());
+      proto->add_shape(static_cast<int64_t>(item_size));
+      for (int d = 1; d < merge_proto.shape_size(); ++d) {
+        proto->add_shape(merge_proto.shape(d));
+      }
+
+      if (use_raw && elem_bytes > 0) {
+        const auto& raw = response.raw_output_contents(out_idx);
+        const size_t byte_offset = elem_offset * elem_bytes;
+        const size_t byte_count = item_elems * elem_bytes;
+        if (byte_offset + byte_count <= raw.size()) {
+          sub_response->add_raw_output_contents(raw.data() + byte_offset, byte_count);
         }
-        case inference::DT_DOUBLE: {
-          absl::Span<const double> data(merge_content.fp64_contents().data() + data_index, item_data_size);
-          sub_content->mutable_fp64_contents()->Add(data.begin(), data.end());
-          break;
-        }
-        case inference::DT_INT32: {
-          absl::Span<const int32_t> data(merge_content.int_contents().data() + data_index, item_data_size);
-          sub_content->mutable_int_contents()->Add(data.begin(), data.end());
-          break;
-        }
-        case inference::DT_UINT32: {
-          absl::Span<const uint32_t> data(merge_content.uint_contents().data() + data_index, item_data_size);
-          sub_content->mutable_uint_contents()->Add(data.begin(), data.end());
-          break;
-        }
-        case inference::DT_INT64: {
-          absl::Span<const int64_t> data(merge_content.int64_contents().data() + data_index, item_data_size);
-          sub_content->mutable_int64_contents()->Add(data.begin(), data.end());
-          break;
-        }
-        case inference::DT_UINT64: {
-          absl::Span<const uint64_t> data(merge_content.uint64_contents().data() + data_index, item_data_size);
-          sub_content->mutable_uint64_contents()->Add(data.begin(), data.end());
-          break;
-        }
-        default: {
-          break;
+      } else {
+        const auto& merge_content = merge_proto.contents();
+        auto* sub_content = proto->mutable_contents();
+        switch (merge_proto.datatype()) {
+          case inference::DT_BOOL:
+            if (elem_offset + item_elems <= static_cast<size_t>(merge_content.bool_contents_size())) {
+              CopySliceToRepeated(merge_content.bool_contents(), elem_offset, item_elems,
+                                  sub_content->mutable_bool_contents());
+            }
+            break;
+          case inference::DT_FLOAT:
+            if (elem_offset + item_elems <= static_cast<size_t>(merge_content.fp32_contents_size())) {
+              CopySliceToRepeated(merge_content.fp32_contents(), elem_offset, item_elems,
+                                  sub_content->mutable_fp32_contents());
+            }
+            break;
+          case inference::DT_DOUBLE:
+            if (elem_offset + item_elems <= static_cast<size_t>(merge_content.fp64_contents_size())) {
+              CopySliceToRepeated(merge_content.fp64_contents(), elem_offset, item_elems,
+                                  sub_content->mutable_fp64_contents());
+            }
+            break;
+          case inference::DT_INT32:
+            if (elem_offset + item_elems <= static_cast<size_t>(merge_content.int_contents_size())) {
+              CopySliceToRepeated(merge_content.int_contents(), elem_offset, item_elems,
+                                  sub_content->mutable_int_contents());
+            }
+            break;
+          case inference::DT_UINT32:
+            if (elem_offset + item_elems <= static_cast<size_t>(merge_content.uint_contents_size())) {
+              CopySliceToRepeated(merge_content.uint_contents(), elem_offset, item_elems,
+                                  sub_content->mutable_uint_contents());
+            }
+            break;
+          case inference::DT_INT64:
+            if (elem_offset + item_elems <= static_cast<size_t>(merge_content.int64_contents_size())) {
+              CopySliceToRepeated(merge_content.int64_contents(), elem_offset, item_elems,
+                                  sub_content->mutable_int64_contents());
+            }
+            break;
+          case inference::DT_UINT64:
+            if (elem_offset + item_elems <= static_cast<size_t>(merge_content.uint64_contents_size())) {
+              CopySliceToRepeated(merge_content.uint64_contents(), elem_offset, item_elems,
+                                  sub_content->mutable_uint64_contents());
+            }
+            break;
+          default:
+            break;
         }
       }
-      data_index += item_data_size;
+      elem_offset += item_elems;
     }
   }
 }
 
-void ServableQueue::AddTask(const BatchTaskPtr &task) {
-  std::unique_lock lock(mutex_);
-  if (group_list_.empty()) {
-    group_list_.push_back(std::make_shared<BatchTaskGroup>());
-    group_list_.back()->task_list_.reserve(queue_size_);
+ServableQueue::ServableQueue(BatchQueueOptions options) : options_(std::move(options)) {}
+
+PredictStatus ServableQueue::AddTask(const BatchTaskPtr& task,
+                                     bool* should_notify_now,
+                                     bool* has_new_deadline,
+                                     std::chrono::steady_clock::time_point* new_deadline) {
+  *should_notify_now = false;
+  *has_new_deadline = false;
+
+  if (task == nullptr || task->size == 0) {
+    return {PredictStatus::INVALID_ARGUMENT, "invalid batch task"};
   }
-  if (IsGroupClose(group_list_.back())) {
-    group_list_.push_back(std::make_shared<BatchTaskGroup>());
-    group_list_.back()->task_list_.reserve(queue_size_);
+  if (task->size > options_.max_batch_size) {
+    return {PredictStatus::INVALID_ARGUMENT, "task size exceeds max_batch_size"};
   }
-  auto& group = group_list_.back();
-  group->task_list_.push_back(task);
-  group->item_size_ += task->size;
+
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (closing_) {
+    return {PredictStatus::MISS_SERVABLE, "servable queue is closing"};
+  }
+
+  // Close current open batch if adding this task would exceed max_batch_size.
+  if (!batches_.empty()) {
+    auto& back = batches_.back();
+    if (!back->closed && back->item_size + task->size > options_.max_batch_size) {
+      back->closed = true;
+      *should_notify_now = true;
+    }
+  }
+
+  bool created_new_batch = false;
+  if (batches_.empty() || batches_.back()->closed) {
+    if (batches_.size() >= options_.max_enqueued_batches) {
+      return {PredictStatus::QUEUE_FULL, "batch queue is full"};
+    }
+    auto group = std::make_shared<BatchTaskGroup>();
+    group->earliest_enqueue_time = now;
+    group->task_list.reserve(std::min<size_t>(options_.max_batch_size, 64));
+    batches_.push_back(std::move(group));
+    created_new_batch = true;
+  }
+
+  auto& back = batches_.back();
+  back->task_list.push_back(task);
+  back->item_size += task->size;
+
+  if (back->item_size >= options_.max_batch_size || options_.batch_timeout_micros == 0) {
+    back->closed = true;
+    *should_notify_now = true;
+  } else if (created_new_batch) {
+    *has_new_deadline = true;
+    *new_deadline = back->earliest_enqueue_time + std::chrono::microseconds(options_.batch_timeout_micros);
+  }
+
+  return {PredictStatus::OK};
 }
-BatchTaskGroupPtr ServableQueue::GetTaskGroup() {
-  std::unique_lock lock(mutex_);
-  if (group_list_.empty()) {
+
+BatchTaskGroupPtr ServableQueue::PopReadyBatch(std::chrono::steady_clock::time_point now,
+                                               bool* has_pending_deadline,
+                                               std::chrono::steady_clock::time_point* next_deadline) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (batches_.empty()) {
     return nullptr;
   }
-  auto group = group_list_.front();
-  if (IsGroupClose(group)) {
-    group_list_.pop_front();
+
+  auto& front = batches_.front();
+  const auto deadline =
+      front->earliest_enqueue_time + std::chrono::microseconds(options_.batch_timeout_micros);
+  const bool ready = front->closed ||
+                     front->item_size >= options_.max_batch_size ||
+                     now >= deadline ||
+                     (closing_ && !front->task_list.empty());
+  if (ready) {
+    auto group = std::move(front);
+    batches_.pop_front();
     return group;
   }
 
+  if (has_pending_deadline != nullptr && next_deadline != nullptr) {
+    if (!*has_pending_deadline || deadline < *next_deadline) {
+      *has_pending_deadline = true;
+      *next_deadline = deadline;
+    }
+  }
   return nullptr;
 }
-bool ServableQueue::IsGroupClose(const BatchTaskGroupPtr &group) const {
-  if (group->task_list_.size() >= queue_size_) {
-    return true;
-  }
-  if (group->item_size_ > size_windows_) {
-    return true;
-  }
-  if (group->item_size_ == 0) {
-    return false;
-  }
 
-  return absl::ToInt64Milliseconds(absl::Now() - group->begin_) >= time_windows_;
-}
-ServableQueue::ServableQueue(uint32_t time_windows, uint32_t size_windows, uint32_t queue_size)
-  : time_windows_(time_windows), size_windows_(size_windows), queue_size_(queue_size) {
-
+void ServableQueue::Stop() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  closing_ = true;
 }
 
-void SharedBatchScheduler::Work() {
-  BatchTaskGroupPtr group_ptr;
+bool ServableQueue::IsDrained() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return closing_ && batches_.empty();
+}
+
+void ServableQueue::AbortAll(const PredictStatus& status) {
+  std::deque<BatchTaskGroupPtr> pending;
   {
-    std::unique_lock lock(mutex_);
-    size_t size = queue_.size();
-    for (int i=0;i<size;++i) {
-      if (queue_.empty()) {
-        break;
-      }
-      auto& node = *current_;
-      auto before = current_;
-      ++current_;
-      if (current_ == queue_.end()) {
-        current_ = queue_.begin();
-      }
-      if (node->IsStop()) {
-        queue_.erase(before);
-        continue;
-      }
-      group_ptr = node->GetTaskGroup();
-      if (group_ptr != nullptr) {
-        break;
+    std::lock_guard<std::mutex> lock(mutex_);
+    closing_ = true;
+    pending.swap(batches_);
+  }
+  for (auto& group : pending) {
+    for (auto& task : group->task_list) {
+      if (task != nullptr) {
+        try {
+          task->promise.set_value(status);
+        } catch (...) {
+        }
       }
     }
   }
-  if (group_ptr == nullptr) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+SharedBatchScheduler::SharedBatchScheduler(const BatchConfig& config,
+                                           BatchMetricsCallback metrics_callback)
+    : default_options_(BatchQueueOptions::FromConfig(config)),
+      metrics_callback_(std::move(metrics_callback)) {
+  uint32_t num_threads = config.num_batch_threads();
+  if (num_threads == 0) {
+    num_threads = std::max<uint32_t>(1, std::thread::hardware_concurrency());
+  }
+  workers_.reserve(num_threads);
+  for (uint32_t i = 0; i < num_threads; ++i) {
+    workers_.emplace_back([this]() { WorkerLoop(); });
+  }
+}
+
+SharedBatchScheduler::~SharedBatchScheduler() {
+  Stop();
+}
+
+ServableQueuePtr SharedBatchScheduler::AddQueue(const BatchQueueOptions& options) {
+  auto queue = std::make_shared<ServableQueue>(options);
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    queues_.push_back(queue);
+  }
+  cv_.notify_one();
+  return queue;
+}
+
+void SharedBatchScheduler::NotifyTaskAdded(const ServableQueuePtr& /*queue*/,
+                                           bool notify_now,
+                                           bool has_new_deadline,
+                                           std::chrono::steady_clock::time_point /*new_deadline*/) {
+  if (notify_now) {
+    cv_.notify_one();
+  } else if (has_new_deadline) {
+    cv_.notify_all();
+  }
+}
+
+void SharedBatchScheduler::NotifyStop() {
+  cv_.notify_all();
+}
+
+void SharedBatchScheduler::Stop() {
+  bool expected = false;
+  if (!stopping_.compare_exchange_strong(expected, true)) {
     return;
   }
-  auto servable = group_ptr->task_list_.front()->servable;
-  auto& spec = servable->GetSpec();
 
-  std::vector<const inference::ModelInferRequest*> request_list;
-  std::vector<inference::ModelInferResponse*> response_list;
-  std::vector<size_t> item_size_list;
-
-  inference::ModelInferRequest request;
-  inference::ModelInferResponse response;
-  for (const auto& item : group_ptr->task_list_) {
-    request_list.push_back(item->context->request_);
-    item_size_list.push_back(item->size);
+  std::vector<ServableQueuePtr> queues_snapshot;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    queues_snapshot = queues_;
   }
-  MergeRequest(request_list, spec, &request);
-  auto merge_context = std::make_shared<PredictContext>(&request, &response);
-  auto status = servable->Predict(merge_context);
-  SplitResponse(response, response_list, item_size_list);
+  for (auto& q : queues_snapshot) {
+    q->Stop();
+  }
+  cv_.notify_all();
 
-  auto& merge_state = merge_context->time_state_;
-  for (const auto& item : group_ptr->task_list_) {
-    auto& state = item->context->time_state_;
-    state.before_pack = merge_state.before_pack;
-    state.before_predict = merge_state.before_predict;
-    state.before_unpack = merge_state.before_unpack;
-    state.after_unpack = merge_state.after_unpack;
+  for (auto& worker : workers_) {
+    if (worker.joinable()) {
+      worker.join();
+    }
+  }
+  workers_.clear();
 
-    item->promise.set_value(status);
+  for (auto& q : queues_snapshot) {
+    q->AbortAll({PredictStatus::MISS_SERVABLE, "batch scheduler stopped"});
   }
 }
 
-SharedBatchScheduler::SharedBatchScheduler(const BatchConfig& config) {
-  uint32_t num = config.num_batch_threads() <= 0 ? std::thread::hardware_concurrency() : config.num_batch_threads();
-  size_windows_ = config.max_batch_size() <= 0 ? 1 : config.max_batch_size();
-  time_windows_ = config.batch_timeout_micros() <= 0 ? 1: config.batch_timeout_micros();
-  queue_size_ = config.max_enqueued_batches() <= 0 ? UINT32_MAX : config.max_enqueued_batches();
+void SharedBatchScheduler::WorkerLoop() {
+  while (true) {
+    BatchTaskGroupPtr ready_group;
+    BatchQueueOptions group_options;
+    bool has_pending_deadline = false;
+    std::chrono::steady_clock::time_point next_deadline{};
 
-  current_ = queue_.begin();
-  workers_.reserve(num);
-  for (int i=0;i<num;++i) {
-    workers_.emplace_back([this](){
-      while (running_) {
-        Work();
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      while (true) {
+        const auto now = std::chrono::steady_clock::now();
+        has_pending_deadline = false;
+
+        // Round-robin scan across active queues, reaping drained stopped queues.
+        size_t visited = 0;
+        while (!queues_.empty() && visited < queues_.size()) {
+          if (next_queue_index_ >= queues_.size()) {
+            next_queue_index_ = 0;
+          }
+          auto q = queues_[next_queue_index_];
+          auto group = q->PopReadyBatch(now, &has_pending_deadline, &next_deadline);
+          if (group != nullptr) {
+            ready_group = std::move(group);
+            group_options = q->Options();
+            next_queue_index_ = (next_queue_index_ + 1) % queues_.size();
+            break;
+          }
+          if (q->IsDrained()) {
+            queues_.erase(queues_.begin() + static_cast<std::ptrdiff_t>(next_queue_index_));
+            if (next_queue_index_ >= queues_.size()) {
+              next_queue_index_ = 0;
+            }
+            continue;
+          }
+          next_queue_index_ = (next_queue_index_ + 1) % queues_.size();
+          ++visited;
+        }
+
+        if (ready_group != nullptr) {
+          break;
+        }
+        if (stopping_.load()) {
+          return;
+        }
+        if (has_pending_deadline) {
+          cv_.wait_until(lock, next_deadline);
+        } else {
+          cv_.wait(lock);
+        }
       }
-    });
+    }
+
+    if (ready_group == nullptr || ready_group->task_list.empty()) {
+      continue;
+    }
+
+    const int64_t after_queue_us = StopWatch::NowMicros();
+    auto servable = ready_group->task_list.front()->servable;
+    std::vector<PredictContextPtr> contexts;
+    contexts.reserve(ready_group->task_list.size());
+    double queue_wait_sum_us = 0.0;
+    for (const auto& task : ready_group->task_list) {
+      task->context->time_state_.before_queue_us = task->enqueue_unix_us;
+      task->context->time_state_.after_queue_us = after_queue_us;
+      if (after_queue_us >= task->enqueue_unix_us) {
+        queue_wait_sum_us += static_cast<double>(after_queue_us - task->enqueue_unix_us);
+      }
+      contexts.push_back(task->context);
+    }
+
+    const uint32_t padded_batch_size = group_options.SelectPaddedBatchSize(ready_group->item_size);
+    PredictStatus status;
+    if (servable == nullptr) {
+      status = {PredictStatus::NULLPTR, "servable is null in batch worker"};
+    } else {
+      try {
+        status = servable->PredictBatch(contexts, padded_batch_size, group_options.pad_variable_length_inputs);
+      } catch (const std::exception& e) {
+        LOG(WARNING) << "batch PredictBatch exception: " << e.what();
+        status = {PredictStatus::PREDICT_ERROR, e.what()};
+      } catch (...) {
+        LOG(WARNING) << "batch PredictBatch unknown exception";
+        status = {PredictStatus::PREDICT_ERROR, "unknown batch error"};
+      }
+    }
+
+    if (metrics_callback_ != nullptr && !group_options.model_name.empty()) {
+      const double avg_wait = queue_wait_sum_us / static_cast<double>(ready_group->task_list.size());
+      metrics_callback_(group_options.model_name, ready_group->item_size, avg_wait);
+    }
+
+    for (auto& task : ready_group->task_list) {
+      try {
+        task->promise.set_value(status);
+      } catch (...) {
+      }
+    }
   }
 }
-SharedBatchScheduler::~SharedBatchScheduler() {
-  running_ = false;
-  for (auto& item : workers_) {
-    item.join();
-  }
-}
-ServableQueueNode SharedBatchScheduler::AddQueue() {
-  std::unique_lock lock(mutex_);
-  queue_.push_front(std::make_shared<ServableQueue>(time_windows_, size_windows_, queue_size_));
-  current_ = queue_.begin();
-  return queue_.begin();
-}
+
 }

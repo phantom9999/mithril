@@ -2,18 +2,13 @@ syntax = "proto3";
 
 package torch.serving;
 
-
-
 message BatchConfig {
   bool enable = 1;
 
-  // SharedBatchScheduler options (see shared_batch_scheduler.h):
+  // SharedBatchScheduler options:
   //
 
   // The maximum size of each batch.
-  //
-  // IMPORTANT: As discussed above, use 'max_batch_size * 2' client threads to
-  // achieve high throughput with batching.
   uint32 max_batch_size = 2;
 
   // If a task has been enqueued for this amount of time (in microseconds), and
@@ -31,9 +26,6 @@ message BatchConfig {
   // Must be >= 1, and should be tuned carefully.
   uint32 num_batch_threads = 5;
 
-  // BatchingSession options (see batching_session.h):
-  //
-
   // The allowed batch sizes. (Ignored if left empty.)
   // Requirements:
   //  - The entries must be in increasing order.
@@ -42,4 +34,8 @@ message BatchConfig {
 
   // Whether to pad variable-length inputs when a batch is formed.
   bool pad_variable_length_inputs = 7;
+
+  // Whether to split a single request whose batch dimension exceeds
+  // 'max_batch_size' into chunks of at most 'max_batch_size'.
+  bool enable_large_batch_splitting = 8;
 }

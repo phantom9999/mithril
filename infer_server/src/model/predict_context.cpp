@@ -1,29 +1,51 @@
 #include "predict_context.h"
-#include <absl/time/clock.h>
+
 #include <absl/strings/str_format.h>
+#include <absl/time/clock.h>
+
+#include "kserve_predict_v2.pb.h"
 
 namespace torch::serving {
 
-PredictContext::PredictContext(const inference::ModelInferRequest* request, inference::ModelInferResponse* response) : request_(request), response_(response) {
-  time_state_.before_queue = absl::ToUnixMicros(absl::Now());
+PredictContext::PredictContext(const inference::ModelInferRequest* request, inference::ModelInferResponse* response)
+    : request_(request), response_(response) {
+  time_state_.start_us = absl::ToUnixMicros(absl::Now());
 }
-bool PredictContext::Check() {
+
+bool PredictContext::Check() const {
   return request_ != nullptr && response_ != nullptr;
 }
 
+bool PredictContext::UseRawOutput() const {
+  if (request_ == nullptr) {
+    return false;
+  }
+  auto it = request_->parameters().find("raw_output");
+  if (it != request_->parameters().end() &&
+      it->second.parameter_choice_case() == inference::InferParameter::kBoolParam) {
+    return it->second.bool_param();
+  }
+  return request_->raw_input_contents_size() > 0;
+}
 
-std::string TimeState::ToString() {
-  if (before_queue == 0 || before_check == 0 || after_check == 0 || before_pack == 0 || before_predict == 0 || before_unpack == 0 || after_unpack == 0) {
+std::string TimeState::ToString() const {
+  if (start_us == 0 || after_unpack_us == 0) {
     return "miss time state";
   }
-  return absl::StrFormat("all:%dus; queue:%dus; check:%dus; pack:%dus; predict:%dus; unpack:%dus",
-                         after_unpack - before_queue,
-                         before_queue - before_pack - (after_check - before_check),
-                         after_check - before_check,
-                         before_predict - before_pack,
-                         before_unpack - before_predict,
-                         after_unpack - before_unpack
-                         );
-}
+  const int64_t total_us = after_unpack_us - start_us;
+  const int64_t check_us = (after_check_us >= before_check_us) ? (after_check_us - before_check_us) : 0;
+  const int64_t queue_us =
+      (before_queue_us > 0 && after_queue_us >= before_queue_us) ? (after_queue_us - before_queue_us) : 0;
+  const int64_t pack_us = (before_predict_us >= before_pack_us) ? (before_predict_us - before_pack_us) : 0;
+  const int64_t predict_us = (before_unpack_us >= before_predict_us) ? (before_unpack_us - before_predict_us) : 0;
+  const int64_t unpack_us = (after_unpack_us >= before_unpack_us) ? (after_unpack_us - before_unpack_us) : 0;
+  return absl::StrFormat("all:%lldus; queue:%lldus; check:%lldus; pack:%lldus; predict:%lldus; unpack:%lldus",
+                         static_cast<long long>(total_us),
+                         static_cast<long long>(queue_us),
+                         static_cast<long long>(check_us),
+                         static_cast<long long>(pack_us),
+                         static_cast<long long>(predict_us),
+                         static_cast<long long>(unpack_us));
 }
 
+}

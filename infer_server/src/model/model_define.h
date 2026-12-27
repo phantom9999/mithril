@@ -1,15 +1,56 @@
 #pragma once
 
-#include <cinttypes>
+#include <cstdint>
+#include <string>
 
 namespace torch::serving {
 
-extern const char* TORCH_MODEL_FILE;
-extern const char* ONNX_MODEL_FILE;
+extern const char* TORCHSCRIPT_MODEL_FILE;
+extern const char* AOTI_MODEL_FILE;
 extern const char* FEATURE_SPEC_FILE;
 extern const char* CHECK_FILE;
 extern const char* MD5_FILE;
 extern const char* WARMUP_FILE;
 
 using ModelVersion = uint64_t;
+
+enum class RuntimeBackend {
+  AUTO = 0,
+  TORCHSCRIPT = 1,
+  AOTI = 2,
+};
+
+enum class ServableState {
+  START = 0,
+  LOADING = 1,
+  AVAILABLE = 2,
+  UNLOADING = 3,
+  END = 4,
+  DISABLED = 5,
+};
+
+const char* ServableStateToString(ServableState state);
+const char* RuntimeBackendToString(RuntimeBackend backend);
+
+struct ServableStateInfo {
+  std::string model_name;
+  ModelVersion version{0};
+  ServableState state{ServableState::START};
+  std::string backend;
+  std::string label;
+  std::string error_message;
+  int64_t load_time_us{0};
+};
+
+struct TorchRuntimeOptions {
+  RuntimeBackend backend{RuntimeBackend::AUTO};
+  bool use_cuda{false};
+  int32_t device_index{0};
+  uint32_t aoti_num_runners{1};
+  bool aoti_run_single_threaded{false};
+  std::string aoti_model_name{"model"};
+  bool optimize_for_inference{true};
+  bool require_warmup{false};
+};
+
 }

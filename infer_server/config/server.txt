@@ -1,0 +1,61 @@
+grpc_port: 8080
+
+grpc_config {
+  port: 8080
+  max_receive_message_bytes: 67108864
+  max_send_message_bytes: 67108864
+}
+
+torch_runtime_config {
+  intra_op_threads: 4
+  inter_op_threads: 2
+}
+
+metrics_config {
+  enable: true
+  port: 9090
+  time_windows: 60
+  quantiles { quantile_percent: 0.5 error_percent: 0.01 }
+  quantiles { quantile_percent: 0.95 error_percent: 0.005 }
+  quantiles { quantile_percent: 0.99 error_percent: 0.001 }
+}
+
+model_manager_config {
+  poll_interval_sec: 10
+  config_poll_interval_sec: 10
+  model_repository_path: "data"
+  num_load_threads: 2
+  max_load_retries: 3
+
+  batch_config {
+    enable: true
+    max_batch_size: 32
+    batch_timeout_micros: 2000
+    max_enqueued_batches: 128
+    num_batch_threads: 2
+    allowed_batch_sizes: 1
+    allowed_batch_sizes: 4
+    allowed_batch_sizes: 8
+    allowed_batch_sizes: 16
+    allowed_batch_sizes: 32
+    pad_variable_length_inputs: false
+    enable_large_batch_splitting: true
+  }
+
+  model_configs {
+    name: "MODEL_1"
+    path: "data/model_1"
+    backend: TORCH_BACKEND_AUTO
+    use_batch: true
+    device: DEVICE_CPU
+    policy {
+      latest {
+        num_versions: 1
+      }
+    }
+    version_labels {
+      key: "stable"
+      value: 20220101
+    }
+  }
+}

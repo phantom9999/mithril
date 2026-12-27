@@ -4,6 +4,12 @@ import "data_type.proto";
 
 package inference;
 
+enum InputFormat {
+  INPUT_FORMAT_AUTO = 0;
+  INPUT_FORMAT_DICT = 1;
+  INPUT_FORMAT_TENSOR_LIST = 2;
+}
+
 message FeatureSpec {
   string name = 1;
   repeated int64 shape = 2;
@@ -13,5 +19,6 @@ message FeatureSpec {
 message ModelSpec {
   repeated FeatureSpec feature_specs = 1;
   string label = 2;
+  repeated FeatureSpec output_specs = 3;
+  InputFormat input_format = 4;
 }
-

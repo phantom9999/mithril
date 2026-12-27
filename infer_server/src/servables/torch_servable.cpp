@@ -1,151 +1,121 @@
 #include "torch_servable.h"
 
-#include <numeric>
-#include <fstream>
+#include <utility>
+#include <vector>
 
-#include <boost/filesystem.hpp>
-#include <torch/script.h>
-#include <glog/logging.h>
-#include <absl/types/span.h>
-#include <absl/strings/numbers.h>
 #include <absl/strings/str_cat.h>
-#include <google/protobuf/text_format.h>
+#include <boost/filesystem.hpp>
+#include <glog/logging.h>
+#include <torch/script.h>
+#include <torch/torch.h>
 
-#include "model_spec.pb.h"
 #include "kserve_predict_v2.pb.h"
-#include "model/model_define.h"
-#include "utils/stop_watch.h"
-#include "utils/pbtext.h"
 #include "model/predict_context.h"
+#include "model_spec.pb.h"
+#include "servables/tensor_utils.h"
+#include "utils/stop_watch.h"
 
 namespace torch::serving {
+namespace {
 
-bool AddFeature(torch::Dict<std::string, torch::Tensor>* dict, const inference::ModelInferRequest::InferInputTensor& proto) {
-  std::vector<int64_t> shape;
-  shape.reserve(proto.shape_size());
-  for (auto& item : proto.shape()) {
-    shape.push_back(item);
-  }
-
-  torch::IntArrayRef shape_ref(shape);
-  switch (proto.datatype()) {
-    case inference::DT_FLOAT: {
-      auto option = torch::TensorOptions(torch::ScalarType::Float);
-      dict->insert(proto.name(), torch::from_blob(const_cast<float*>(proto.contents().fp32_contents().data()), shape_ref, option));
-      break;
-    }
-    case inference::DT_DOUBLE: {
-      auto option = torch::TensorOptions(torch::ScalarType::Double);
-      dict->insert(proto.name(), torch::from_blob(const_cast<double*>(proto.contents().fp64_contents().data()), shape_ref, option));
-      break;
-    }
-    case inference::DT_INT32: {
-      auto option = torch::TensorOptions(torch::ScalarType::Int);
-      dict->insert(proto.name(), torch::from_blob(const_cast<int32_t *>(proto.contents().int_contents().data()), shape_ref, option));
-      break;
-    }
-    case inference::DT_UINT32: {
-      auto option = torch::TensorOptions(torch::ScalarType::Int);
-      dict->insert(proto.name(), torch::from_blob(const_cast<uint32_t *>(proto.contents().uint_contents().data()), shape_ref, option));
-      break;
-    }
-    case inference::DT_INT64: {
-      auto option = torch::TensorOptions(torch::ScalarType::Long);
-      dict->insert(proto.name(), torch::from_blob(const_cast<int64_t*>(proto.contents().int64_contents().data()), shape_ref, option));
-      break;
-    }
-    case inference::DT_UINT64: {
-      auto option = torch::TensorOptions(torch::ScalarType::Long);
-      dict->insert(proto.name(), torch::from_blob(const_cast<uint64_t *>(proto.contents().uint64_contents().data()), shape_ref, option));
-      break;
-    }
-    default: {
-      LOG(WARNING) << "feature [" << proto.name() << "] 'type is [" << inference::DataType_Name(proto.datatype()) << "] and does not support now";
-      return false;
-    }
-  }
-  return true;
+const std::string& EmptyString() {
+  static const std::string kEmpty;
+  return kEmpty;
 }
 
-bool PackResult(const torch::Tensor& tensor, inference::ModelInferResponse::InferOutputTensor * tensor_proto) {
-  int64_t all_size = 1;
-  for (const auto& size : tensor.sizes()) {
-    tensor_proto->add_shape(size);
-    all_size *= size;
-  }
-  auto* content = tensor_proto->mutable_contents();
-  switch (torch::typeMetaToScalarType(tensor.dtype())) {
-    case torch::ScalarType::Int:{
-      tensor_proto->set_datatype(inference::DT_INT32);
-      absl::Span<int32_t> line(tensor.data_ptr<int32_t>(), all_size);
-      content->mutable_int_contents()->Add(line.begin(), line.end());
-      break;
-    }
-    case torch::ScalarType::Long:{
-      tensor_proto->set_datatype(inference::DT_INT64);
-      absl::Span<int64_t> line(tensor.data_ptr<int64_t>(), all_size);
-      content->mutable_int64_contents()->Add(line.begin(), line.end());
-      break;
-    }
-    case torch::ScalarType::Float:{
-      tensor_proto->set_datatype(inference::DT_FLOAT);
-      absl::Span<float> line(tensor.data_ptr<float>(), all_size);
-      content->mutable_fp32_contents()->Add(line.begin(), line.end());
-      break;
-    }
-    case torch::ScalarType::Double:{
-      tensor_proto->set_datatype(inference::DT_DOUBLE);
-      absl::Span<double> line(tensor.data_ptr<double>(), all_size);
-      content->mutable_fp64_contents()->Add(line.begin(), line.end());
-      break;
-    }
-    default: {
-      return false;
-    }
-  }
-  return true;
+const inference::ModelSpec& EmptySpec() {
+  static const inference::ModelSpec kEmpty;
+  return kEmpty;
 }
 
-torch::serving::PredictStatus PrePredict(const inference::ModelInferRequest& request, std::vector<torch::jit::IValue>* inputs) {
-  torch::Dict<std::string, torch::Tensor> features;
-  for (const auto& entry : request.inputs()) {
-    if (!AddFeature(&features, entry)) {
-      return {PredictStatus::FEATURE_TYPE_ERROR, entry.name() + " not support"};
-    }
-  }
-  inputs->emplace_back(features);
-  return {PredictStatus::OK};
+const CompiledModelSpec& EmptyCompiledSpec() {
+  static const CompiledModelSpec kEmpty;
+  return kEmpty;
 }
 
-PredictStatus PostPredict(const torch::IValue& result, inference::ModelInferResponse* response) {
-  if (!result.isGenericDict()) {
-    LOG(WARNING) << "result not dict";
-    return {PredictStatus::RESULT_TYPE_ERROR, "model result is no dict"};
-  }
-  auto* result_map = response->mutable_outputs();
-  for (const auto& entry : result.toGenericDict()) {
-    auto& key = entry.key();
-    auto& value = entry.value();
-    if (!key.isString()|| !value.isTensor()) {
-      LOG(WARNING) << "key value type error";
-      continue;
+bool DetectDictInput(const torch::jit::script::Module& module) {
+  try {
+    auto method = module.get_method("forward");
+    const auto& args = method.function().getSchema().arguments();
+    // arguments[0] is 'self'
+    if (args.size() == 2 && args[1].type()->kind() == c10::TypeKind::DictType) {
+      return true;
     }
-    auto* line_result = response->add_outputs();
-    line_result->set_name(key.toStringRef());
-    const auto& tensor = value.toTensor();
-    if (!PackResult(tensor, line_result)) {
-      LOG(WARNING) << "result [" << key.toStringRef() << "] not support";
-    }
+    return false;
+  } catch (const c10::Error& e) {
+    LOG(WARNING) << "failed to inspect TorchScript forward schema, defaulting to dict input: " << e.msg();
+    return true;
   }
-  return {PredictStatus::OK};
 }
+
+PredictStatus ExtractNamedOutputs(const torch::IValue& result,
+                                  const inference::ModelSpec& spec,
+                                  std::vector<std::pair<std::string, torch::Tensor>>* named_outputs) {
+  named_outputs->clear();
+  if (result.isGenericDict()) {
+    for (const auto& entry : result.toGenericDict()) {
+      const auto& key = entry.key();
+      const auto& value = entry.value();
+      if (!key.isString() || !value.isTensor()) {
+        LOG(WARNING) << "ignoring non-(string, tensor) entry in dict output";
+        continue;
+      }
+      named_outputs->emplace_back(key.toStringRef(), value.toTensor());
+    }
+    if (named_outputs->empty()) {
+      return {PredictStatus::RESULT_TYPE_ERROR, "model dict output contained no tensor values"};
+    }
+    return {PredictStatus::OK};
+  }
+
+  auto output_name_for = [&spec](size_t idx) -> std::string {
+    if (idx < static_cast<size_t>(spec.output_specs_size()) && !spec.output_specs(static_cast<int>(idx)).name().empty()) {
+      return spec.output_specs(static_cast<int>(idx)).name();
+    }
+    return absl::StrCat("output_", idx);
+  };
+
+  if (result.isTensor()) {
+    named_outputs->emplace_back(output_name_for(0), result.toTensor());
+    return {PredictStatus::OK};
+  }
+  if (result.isTuple()) {
+    const auto& elems = result.toTupleRef().elements();
+    named_outputs->reserve(elems.size());
+    for (size_t i = 0; i < elems.size(); ++i) {
+      if (!elems[i].isTensor()) {
+        return {PredictStatus::RESULT_TYPE_ERROR,
+                absl::StrCat("tuple output element ", i, " is not a tensor")};
+      }
+      named_outputs->emplace_back(output_name_for(i), elems[i].toTensor());
+    }
+    return {PredictStatus::OK};
+  }
+  if (result.isTensorList()) {
+    const auto tensors = result.toTensorVector();
+    named_outputs->reserve(tensors.size());
+    for (size_t i = 0; i < tensors.size(); ++i) {
+      named_outputs->emplace_back(output_name_for(i), tensors[i]);
+    }
+    return {PredictStatus::OK};
+  }
+
+  return {PredictStatus::RESULT_TYPE_ERROR, "unsupported TorchScript output type"};
+}
+
+}  // namespace
 
 struct TorchServable::TorchModule {
   torch::jit::script::Module a_module;
   inference::ModelSpec spec;
-  int64_t version{0};
+  CompiledModelSpec compiled_spec;
+  ModelVersion version{0};
   std::string label;
+  torch::Device device{torch::kCPU};
+  bool use_dict_input{true};
 };
+
+TorchServable::TorchServable(TorchRuntimeOptions options) : options_(std::move(options)) {}
 
 bool TorchServable::Init(const std::string& path) {
   StopWatch stop_watch;
@@ -153,91 +123,184 @@ bool TorchServable::Init(const std::string& path) {
   boost::filesystem::path model_dir(path);
 
   if (!ReadVersion(path, &torch_model->version)) {
+    LOG(WARNING) << "invalid model version directory: " << path;
     return false;
   }
   if (!ReadSpec(path, &torch_model->spec)) {
     return false;
   }
-  LOG(INFO) << "model:" << path << "; version: " << torch_model->version
-    << "; spec: " << torch_model->spec.ShortDebugString();
+  torch_model->compiled_spec = CompiledModelSpec::Build(torch_model->spec);
+  torch_model->label = torch_model->spec.label();
 
-  auto model_file = model_dir / TORCH_MODEL_FILE;
-  torch::InferenceMode inference_mode(true);
+  if (options_.use_cuda && torch::cuda::is_available()) {
+    torch_model->device = torch::Device(torch::kCUDA, static_cast<torch::DeviceIndex>(options_.device_index));
+  } else {
+    if (options_.use_cuda) {
+      LOG(WARNING) << "CUDA requested for " << path << " but CUDA is unavailable; falling back to CPU";
+    }
+    torch_model->device = torch::Device(torch::kCPU);
+  }
+
+  auto model_file = model_dir / TORCHSCRIPT_MODEL_FILE;
+  c10::InferenceMode inference_mode(true);
   try {
-    auto a_module = torch::jit::load(model_file.string());
-    a_module.eval();
-    torch_model->a_module = a_module;
+    auto loaded_module = torch::jit::load(model_file.string(), torch_model->device);
+    loaded_module.eval();
+
+    if (options_.optimize_for_inference) {
+      try {
+        loaded_module = torch::jit::optimize_for_inference(loaded_module);
+      } catch (const c10::Error& e) {
+        LOG(WARNING) << "optimize_for_inference failed for " << model_file.string()
+                     << ", using unoptimized eval module: " << e.msg();
+      }
+    }
+
+    switch (torch_model->spec.input_format()) {
+      case inference::INPUT_FORMAT_DICT:
+        torch_model->use_dict_input = true;
+        break;
+      case inference::INPUT_FORMAT_TENSOR_LIST:
+        torch_model->use_dict_input = false;
+        break;
+      case inference::INPUT_FORMAT_AUTO:
+      default:
+        torch_model->use_dict_input = DetectDictInput(loaded_module);
+        break;
+    }
+
+    torch_model->a_module = std::move(loaded_module);
   } catch (const c10::Error& e) {
-    LOG(WARNING) << "load " << path << " error: " << e.msg();
-    return false;
-  }
-  torch_module_ = torch_model;
-  // 预热
-  if (!Warmup(path)) {
+    LOG(WARNING) << "load TorchScript model " << model_file.string() << " error: " << e.msg();
     return false;
   }
 
-  LOG(INFO) << "model path:" << path
-            << "; version: " << torch_module_->version
-            << "; spec: " << torch_module_->spec.ShortDebugString()
-            << "; cost " << stop_watch.Elapsed() << "us";
+  // Tentatively publish module for Warmup(), revert if warmup fails.
+  torch_module_ = torch_model;
+  if (!Warmup(path, options_.require_warmup)) {
+    torch_module_.reset();
+    return false;
+  }
+
+  LOG(INFO) << "loaded TorchScript model path:" << path
+            << "; version:" << torch_module_->version
+            << "; device:" << torch_module_->device.str()
+            << "; dict_input:" << torch_module_->use_dict_input
+            << "; label:" << torch_module_->label
+            << "; spec:" << torch_module_->spec.ShortDebugString()
+            << "; cost:" << stop_watch.Elapsed() << "us";
   return true;
 }
 
-const std::string& TorchServable::GetLabel() {
+const std::string& TorchServable::GetLabel() const {
   if (torch_module_ == nullptr) {
-    static std::string empty;
-    return empty;
+    return EmptyString();
   }
   return torch_module_->label;
 }
 
-const inference::ModelSpec &TorchServable::GetSpec() {
+const inference::ModelSpec& TorchServable::GetSpec() const {
+  if (torch_module_ == nullptr) {
+    return EmptySpec();
+  }
   return torch_module_->spec;
 }
 
-PredictStatus TorchServable::PredictWithoutCheck(const PredictContextPtr &predict_context) {
-  if (torch_module_ == nullptr || predict_context == nullptr || !predict_context->Check()) {
-    LOG(WARNING) << "module nullptr";
-    return {PredictStatus::NULLPTR};
+const CompiledModelSpec& TorchServable::GetCompiledSpec() const {
+  if (torch_module_ == nullptr) {
+    return EmptyCompiledSpec();
   }
-  auto* request = predict_context->request_;
-  auto* response = predict_context->response_;
-  StopWatch stop_watch;
-  predict_context->time_state_.before_pack = stop_watch.Current();
+  return torch_module_->compiled_spec;
+}
+
+ModelVersion TorchServable::GetVersion() const {
+  if (torch_module_ == nullptr) {
+    return 0;
+  }
+  return torch_module_->version;
+}
+
+PredictStatus TorchServable::PredictWithoutCheck(const PredictContextPtr& predict_context) {
+  return PredictBatch({predict_context}, 0, false);
+}
+
+PredictStatus TorchServable::PredictBatch(const std::vector<PredictContextPtr>& contexts,
+                                          uint32_t padded_batch_size,
+                                          bool pad_variable_length_inputs) {
+  auto module = torch_module_;
+  if (module == nullptr) {
+    return {PredictStatus::NULLPTR, "TorchScript module is not initialized"};
+  }
+  if (contexts.empty()) {
+    return {PredictStatus::INVALID_ARGUMENT, "empty context batch"};
+  }
+
+  const int64_t before_pack_us = StopWatch::NowMicros();
+  std::vector<torch::Tensor> input_tensors;
+  std::vector<size_t> item_sizes;
+  auto status = BuildBatchedInputTensors(contexts,
+                                         module->compiled_spec,
+                                         module->device,
+                                         padded_batch_size,
+                                         pad_variable_length_inputs,
+                                         &input_tensors,
+                                         &item_sizes);
+  if (!status.Ok()) {
+    return status;
+  }
+
   std::vector<torch::jit::IValue> inputs;
-  {
-    auto status = PrePredict(*request, &inputs);
-    if (!status.Ok()) {
-      return status;
+  if (module->use_dict_input) {
+    torch::Dict<std::string, torch::Tensor> dict;
+    dict.reserve(input_tensors.size());
+    for (size_t i = 0; i < input_tensors.size(); ++i) {
+      dict.insert(module->compiled_spec.features[i].name, std::move(input_tensors[i]));
+    }
+    inputs.emplace_back(std::move(dict));
+  } else {
+    inputs.reserve(input_tensors.size());
+    for (auto& tensor : input_tensors) {
+      inputs.emplace_back(std::move(tensor));
     }
   }
-  predict_context->time_state_.before_predict = stop_watch.Current();
+
+  const int64_t before_predict_us = StopWatch::NowMicros();
   torch::IValue result;
   try {
-    torch::jit::setGraphExecutorOptimize(true);
-    torch::InferenceMode inference_mode(true);
-    torch::NoGradGuard no_grad;
-    result = torch_module_->a_module.forward(inputs);
-  } catch (const torch::Error& e) {
-    LOG(WARNING) << "predict error: " << e.msg();
+    c10::InferenceMode inference_mode(true);
+    result = module->a_module.forward(inputs);
+  } catch (const c10::Error& e) {
+    LOG(WARNING) << "TorchScript predict error: " << e.msg();
     return {PredictStatus::PREDICT_ERROR, e.msg()};
+  } catch (const std::exception& e) {
+    LOG(WARNING) << "TorchScript predict exception: " << e.what();
+    return {PredictStatus::PREDICT_ERROR, e.what()};
   } catch (...) {
-    LOG(WARNING) << "predict error";
-    return {PredictStatus::PREDICT_ERROR, "unknonw"};
+    LOG(WARNING) << "TorchScript predict unknown error";
+    return {PredictStatus::PREDICT_ERROR, "unknown error"};
   }
-  predict_context->time_state_.before_unpack = stop_watch.Current();
-  {
-    auto status = PostPredict(result, response);
-    if (!status.Ok()) {
-      return status;
-    }
-    response->set_id(request->id());
-    response->set_model_name(request->model_name());
-    response->set_model_version(torch_module_->version);
+
+  const int64_t before_unpack_us = StopWatch::NowMicros();
+  std::vector<std::pair<std::string, torch::Tensor>> named_outputs;
+  status = ExtractNamedOutputs(result, module->spec, &named_outputs);
+  if (!status.Ok()) {
+    return status;
   }
-  predict_context->time_state_.after_unpack = stop_watch.Current();
+
+  status = UnpackBatchedOutputTensors(named_outputs, contexts, item_sizes, module->version);
+  if (!status.Ok()) {
+    return status;
+  }
+  const int64_t after_unpack_us = StopWatch::NowMicros();
+
+  for (const auto& ctx : contexts) {
+    ctx->time_state_.before_pack_us = before_pack_us;
+    ctx->time_state_.before_predict_us = before_predict_us;
+    ctx->time_state_.before_unpack_us = before_unpack_us;
+    ctx->time_state_.after_unpack_us = after_unpack_us;
+  }
 
   return {PredictStatus::OK};
 }
+
 }
