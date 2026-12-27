@@ -18,7 +18,8 @@ C++ 在线服务、基础组件与工具代码集合。
 - [flow_engine](flow_engine)
   - 基于 Boost.Fiber 实现的图引擎服务
 - [feature_server](feature_server)
-  - 特征服务实现
+  - 基于 gRPC + Protobuf 的配置化、算子化在线特征提取服务
+  - 对接 `material_server` 正排服务，支持单值/多值/交叉特征算子、DAG 派生与张量分组，并直接打包面向 `infer_server` 的 KServe Predict V2 推理请求
 - [material_server](material_server)
   - 基于 gRPC + Protobuf + Redis 的通用正排（物料）查询服务
   - 支持多类型特征过滤、可选本地内存 LRU 与 RocksDB 多级缓存及统计接口

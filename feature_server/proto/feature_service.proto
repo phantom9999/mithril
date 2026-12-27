@@ -1,0 +1,112 @@
+syntax = "proto3";
+
+package feature;
+
+import "proto/data_type.proto";
+import "proto/kserve_predict_v2.proto";
+import "proto/material.proto";
+
+message ExtractFeatureRequest {
+  string trace_id = 1;
+  string model_name = 2;
+  oneof version_choice {
+    uint64 model_version = 3;
+    string version_label = 4;
+  }
+  string user_id = 5;
+  repeated string item_ids = 6;
+  map<string, material.FeatureValue> context_features = 7;
+  bool bypass_material_cache = 8;
+  bool use_raw_input_contents = 9;
+}
+
+message ExtractStats {
+  uint32 requested_items = 1;
+  uint32 extracted_items = 2;
+  uint32 missing_items = 3;
+  bool user_found = 4;
+  uint32 material_item_fields = 5;
+  uint32 material_user_fields = 6;
+  uint64 material_latency_us = 7;
+  uint64 extract_latency_us = 8;
+  uint64 pack_latency_us = 9;
+  uint64 total_latency_us = 10;
+}
+
+message ExtractFeatureResponse {
+  string trace_id = 1;
+  int32 code = 2;
+  string message = 3;
+  inference.ModelInferRequest infer_request = 4;
+  repeated string item_ids = 5;
+  repeated string missing_item_ids = 6;
+  ExtractStats stats = 7;
+}
+
+message ListModelsRequest {}
+
+message ModelSummary {
+  string model_name = 1;
+  uint64 model_version = 2;
+  string version_label = 3;
+  uint32 feature_count = 4;
+  uint32 output_tensor_count = 5;
+  repeated string required_item_features = 6;
+  repeated string required_user_features = 7;
+}
+
+message ListModelsResponse {
+  repeated ModelSummary models = 1;
+}
+
+message GetModelSchemaRequest {
+  string model_name = 1;
+}
+
+message TensorSchema {
+  string name = 1;
+  inference.DataType datatype = 2;
+  // First dimension is -1 (dynamic batch size).
+  repeated int64 shape = 3;
+}
+
+message GetModelSchemaResponse {
+  string model_name = 1;
+  uint64 model_version = 2;
+  string version_label = 3;
+  string item_namespace = 4;
+  string user_namespace = 5;
+  repeated string required_item_features = 6;
+  repeated string required_user_features = 7;
+  repeated string required_context_features = 8;
+  repeated TensorSchema infer_inputs = 9;
+}
+
+message ReloadConfigRequest {}
+
+message ReloadConfigResponse {
+  bool success = 1;
+  string message = 2;
+  uint32 loaded_models = 3;
+}
+
+message GetStatsRequest {}
+
+message GetStatsResponse {
+  uint64 total_requests = 1;
+  uint64 failed_requests = 2;
+  uint64 total_requested_items = 3;
+  uint64 total_extracted_items = 4;
+  uint64 total_missing_items = 5;
+  uint64 material_errors = 6;
+  uint64 loaded_models = 7;
+  uint64 config_reload_count = 8;
+}
+
+service FeatureService {
+  rpc ExtractFeature(ExtractFeatureRequest) returns (ExtractFeatureResponse);
+  rpc ListModels(ListModelsRequest) returns (ListModelsResponse);
+  rpc GetModelSchema(GetModelSchemaRequest) returns (GetModelSchemaResponse);
+  rpc ReloadConfig(ReloadConfigRequest) returns (ReloadConfigResponse);
+  rpc GetStats(GetStatsRequest) returns (GetStatsResponse);
+}

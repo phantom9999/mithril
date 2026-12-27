@@ -1,0 +1,64 @@
+syntax = "proto3";
+
+package material;
+
+import "proto/material.proto";
+
+message CacheHitStats {
+  uint32 l1_hits = 1;
+  uint32 l2_hits = 2;
+  uint32 redis_hits = 3;
+  uint32 misses = 4;
+}
+
+message BatchGetRequest {
+  string trace_id = 1;
+  string namespace_name = 2;
+  repeated string ids = 3;
+  repeated string feature_names = 4;
+  bool bypass_local_cache = 5;
+}
+
+message MaterialItem {
+  string id = 1;
+  map<string, FeatureValue> features = 2;
+  int64 update_time_ms = 3;
+  uint64 version = 4;
+}
+
+message BatchGetResponse {
+  string trace_id = 1;
+  int32 code = 2;
+  string message = 3;
+  repeated MaterialItem items = 4;
+  repeated string missing_ids = 5;
+  CacheHitStats stats = 6;
+}
+
+message GetStatsRequest {}
+
+message CacheTierStats {
+  bool enabled = 1;
+  uint64 hits = 2;
+  uint64 misses = 3;
+  uint64 entry_count = 4;
+  uint64 evictions = 5;
+}
+
+message GetStatsResponse {
+  uint64 total_requests = 1;
+  uint64 total_queried_ids = 2;
+  uint64 total_found_ids = 3;
+  uint64 total_missing_ids = 4;
+  uint64 redis_errors = 5;
+  uint64 parse_errors = 6;
+  CacheTierStats memory_cache = 7;
+  CacheTierStats rocksdb_cache = 8;
+  uint64 redis_hits = 9;
+  uint64 redis_misses = 10;
+}
+
+service MaterialService {
+  rpc BatchGet(BatchGetRequest) returns (BatchGetResponse);
+  rpc GetStats(GetStatsRequest) returns (GetStatsResponse);
+}

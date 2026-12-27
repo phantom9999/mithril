@@ -1,0 +1,23 @@
+grpc {
+  listen_address: "0.0.0.0:8081"
+  max_receive_message_size_mb: 16
+  max_send_message_size_mb: 64
+}
+
+material {
+  target: "127.0.0.1:8080"
+  timeout_ms: 200
+  retry_count: 1
+  max_batch_ids: 500
+  channel_pool_size: 2
+  bypass_local_cache: false
+}
+
+service {
+  max_items_per_request: 1000
+  default_item_namespace: "item"
+  default_user_namespace: "user"
+  config_reload_interval_sec: 0
+}
+
+models_config_dir: "conf/models"

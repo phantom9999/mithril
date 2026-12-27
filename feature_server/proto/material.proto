@@ -1,0 +1,76 @@
+syntax = "proto3";
+
+package material;
+
+message Int32List {
+  repeated int32 values = 1;
+}
+
+message Int64List {
+  repeated int64 values = 1;
+}
+
+message Uint32List {
+  repeated uint32 values = 1;
+}
+
+message Uint64List {
+  repeated uint64 values = 1;
+}
+
+message FloatList {
+  repeated float values = 1;
+}
+
+message DoubleList {
+  repeated double values = 1;
+}
+
+message BoolList {
+  repeated bool values = 1;
+}
+
+message StringList {
+  repeated string values = 1;
+}
+
+message BytesList {
+  repeated bytes values = 1;
+}
+
+message FeatureValue {
+  oneof value {
+    int32 int32_val = 1;
+    int64 int64_val = 2;
+    uint32 uint32_val = 3;
+    uint64 uint64_val = 4;
+    float float_val = 5;
+    double double_val = 6;
+    bool bool_val = 7;
+    string string_val = 8;
+    bytes bytes_val = 9;
+    Int32List int32_list = 10;
+    Int64List int64_list = 11;
+    Uint32List uint32_list = 12;
+    Uint64List uint64_list = 13;
+    FloatList float_list = 14;
+    DoubleList double_list = 15;
+    BoolList bool_list = 16;
+    StringList string_list = 17;
+    BytesList bytes_list = 18;
+  }
+}
+
+// Serialized directly as the value stored in Redis.
+message MaterialRecord {
+  string id = 1;
+  map<string, FeatureValue> features = 2;
+  int64 update_time_ms = 3;
+  uint64 version = 4;
+}
+
+// Internal wrapper stored in local RocksDB L2 cache to avoid re-serializing MaterialRecord.
+message CacheEnvelope {
+  bytes payload = 1;
+  int64 expire_at_ms = 2;
+}

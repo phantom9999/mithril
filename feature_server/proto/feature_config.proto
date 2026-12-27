@@ -1,0 +1,318 @@
+syntax = "proto3";
+
+package feature;
+
+import "proto/data_type.proto";
+
+// Data entity source for operator inputs.
+enum EntitySource {
+  ENTITY_ITEM = 0;
+  ENTITY_USER = 1;
+  ENTITY_CONTEXT = 2;
+  ENTITY_DERIVED = 3;
+}
+
+// High-level feature category metadata (useful for schema inspection and docs).
+enum FeatureCategory {
+  CATEGORY_SINGLE_VALUE = 0;
+  CATEGORY_MULTI_VALUE = 1;
+  CATEGORY_CROSS = 2;
+  CATEGORY_DENSE_VECTOR = 3;
+}
+
+// Policy when an item ID requested by the caller is missing from material_server.
+enum MissingItemPolicy {
+  MISSING_ITEM_FILL_DEFAULT = 0;
+  MISSING_ITEM_SKIP = 1;
+}
+
+// Reference to a raw or derived feature input.
+message FeatureInputRef {
+  EntitySource source = 1;
+  string field = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Single-value operators (5)
+// ---------------------------------------------------------------------------
+
+message RawIdentityParam {
+  double default_value = 1;
+  string default_string = 2;
+  bool default_bool = 3;
+  // In proto3 scalar zero values are indistinguishable from unset, so use an
+  // explicit flag to opt into linear scaling: y = x * scale + offset.
+  bool apply_linear = 4;
+  double scale = 5;
+  double offset = 6;
+}
+
+message NumericTransformParam {
+  enum TransformType {
+    TRANSFORM_NONE = 0;
+    TRANSFORM_LINEAR = 1;
+    TRANSFORM_ZSCORE = 2;
+    TRANSFORM_MIN_MAX = 3;
+    TRANSFORM_LOG1P = 4;
+    TRANSFORM_SIGNED_LOG1P = 5;
+    TRANSFORM_CLIP = 6;
+  }
+
+  TransformType transform = 1;
+  double default_value = 2;
+  bool has_clip_min = 3;
+  double clip_min = 4;
+  bool has_clip_max = 5;
+  double clip_max = 6;
+  // Linear: y = x * scale + offset
+  double scale = 7;
+  double offset = 8;
+  // Z-score: y = (x - mean) / std
+  double mean = 9;
+  double std = 10;
+  // Min-Max: y = (x - min_val) / (max_val - min_val)
+  double min_val = 11;
+  double max_val = 12;
+  // Base multiplier for log1p (0 defaults to 1.0)
+  double log_scale = 13;
+}
+
+message BucketizeParam {
+  // Strictly increasing split boundaries b_0 < b_1 < ... < b_{k-1}.
+  // Produces k+1 buckets: (-inf, b_0), [b_0, b_1), ..., [b_{k-1}, +inf).
+  repeated double boundaries = 1;
+  double default_value = 2;
+  bool missing_to_zero_bucket = 3;
+  bool one_hot = 4;
+}
+
+message HashBucketParam {
+  uint64 num_buckets = 1;
+  uint64 seed = 2;
+  // If > 0, reserves [0, id_offset) (e.g. 0 for padding/missing).
+  uint64 id_offset = 3;
+  uint64 missing_id = 4;
+  string prefix = 5;
+}
+
+message VocabLookupParam {
+  map<string, int64> vocab = 1;
+  string vocab_file = 2;
+  int64 missing_id = 3;
+  int64 oov_id = 4;
+  bool hash_oov = 5;
+  uint64 oov_buckets = 6;
+  uint64 oov_bucket_offset = 7;
+  uint64 hash_seed = 8;
+}
+
+// ---------------------------------------------------------------------------
+// Multi-value operators (5)
+// ---------------------------------------------------------------------------
+
+message MultiHashBucketParam {
+  uint64 num_buckets = 1;
+  uint32 max_length = 2;
+  uint64 seed = 3;
+  uint64 id_offset = 4;
+  uint64 pad_id = 5;
+  string delimiter = 6;
+  bool deduplicate = 7;
+  bool truncate_tail = 8;
+  string prefix = 9;
+}
+
+message MultiVocabLookupParam {
+  map<string, int64> vocab = 1;
+  string vocab_file = 2;
+  uint32 max_length = 3;
+  int64 pad_id = 4;
+  int64 oov_id = 5;
+  bool hash_oov = 6;
+  uint64 oov_buckets = 7;
+  uint64 oov_bucket_offset = 8;
+  uint64 hash_seed = 9;
+  string delimiter = 10;
+  bool deduplicate = 11;
+  bool truncate_tail = 12;
+}
+
+message MultiHotParam {
+  repeated string vocab_tokens = 1;
+  string vocab_file = 2;
+  string delimiter = 3;
+  bool count_mode = 4;
+  bool l2_normalize = 5;
+  bool include_oov_slot = 6;
+}
+
+message SequencePoolParam {
+  enum PoolType {
+    POOL_MEAN = 0;
+    POOL_SUM = 1;
+    POOL_MAX = 2;
+    POOL_MIN = 3;
+    POOL_COUNT = 4;
+    POOL_L2_NORM = 5;
+  }
+
+  repeated PoolType pool_types = 1;
+  double default_value = 2;
+  uint32 max_length = 3;
+  bool truncate_tail = 4;
+}
+
+message DenseVectorParam {
+  uint32 dim = 1;
+  double default_value = 2;
+  bool l2_normalize = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Cross operators (3)
+// ---------------------------------------------------------------------------
+
+message CrossHashParam {
+  uint64 num_buckets = 1;
+  uint64 seed = 2;
+  uint64 id_offset = 3;
+  uint64 missing_id = 4;
+  string separator = 5;
+  // When max_length > 1 (or force_list = true), outputs a fixed-length vector.
+  uint32 max_length = 6;
+  uint64 pad_id = 7;
+  uint32 max_combinations = 8;
+  string delimiter = 9;
+  bool deduplicate = 10;
+  // If true, skips the entire combination when any input slot is missing.
+  bool skip_if_any_missing = 11;
+  bool include_field_names = 12;
+}
+
+message CrossNumericParam {
+  enum OpType {
+    CROSS_OP_ADD = 0;
+    CROSS_OP_SUB = 1;
+    CROSS_OP_MUL = 2;
+    CROSS_OP_DIV = 3;
+    CROSS_OP_ABS_DIFF = 4;
+    CROSS_OP_RATIO_DIFF = 5;
+    CROSS_OP_DOT_PRODUCT = 6;
+    CROSS_OP_COSINE_SIMILARITY = 7;
+  }
+
+  OpType op = 1;
+  double epsilon = 2;
+  double default_value = 3;
+}
+
+message CrossSetIntersectParam {
+  enum Mode {
+    SET_COUNT = 0;
+    SET_JACCARD = 1;
+    SET_HIT_FLAG = 2;
+    SET_OVERLAP_LEFT = 3;
+    SET_OVERLAP_RIGHT = 4;
+    SET_INTERSECT_HASH_IDS = 5;
+  }
+
+  Mode mode = 1;
+  string delimiter = 2;
+  uint32 max_length = 3;
+  uint64 num_buckets = 4;
+  uint64 seed = 5;
+  uint64 id_offset = 6;
+  uint64 pad_id = 7;
+  double default_value = 8;
+}
+
+// ---------------------------------------------------------------------------
+// Feature & model configuration
+// ---------------------------------------------------------------------------
+
+message FeatureSpecConfig {
+  string name = 1;
+  FeatureCategory category = 2;
+  // Optional: if empty, inferred from op_param oneof case.
+  string operator_type = 3;
+  repeated FeatureInputRef inputs = 4;
+  inference.DataType output_dtype = 5;
+  // When feature width is 1 and squeeze_unit_dim is true, shape is [B];
+  // otherwise [B, width].
+  bool squeeze_unit_dim = 6;
+  // If true, computed for downstream ENTITY_DERIVED operators only and omitted
+  // from ModelInferRequest inputs.
+  bool intermediate_only = 7;
+
+  oneof op_param {
+    RawIdentityParam raw_identity = 10;
+    NumericTransformParam numeric_transform = 11;
+    BucketizeParam bucketize = 12;
+    HashBucketParam hash_bucket = 13;
+    VocabLookupParam vocab_lookup = 14;
+    MultiHashBucketParam multi_hash_bucket = 20;
+    MultiVocabLookupParam multi_vocab_lookup = 21;
+    MultiHotParam multi_hot = 22;
+    SequencePoolParam sequence_pool = 23;
+    DenseVectorParam dense_vector = 24;
+    CrossHashParam cross_hash = 30;
+    CrossNumericParam cross_numeric = 31;
+    CrossSetIntersectParam cross_set_intersect = 32;
+  }
+}
+
+// Optional concatenation of multiple extracted features along dim-1 -> [B, sum(D_i)].
+message TensorGroupConfig {
+  string name = 1;
+  repeated string feature_names = 2;
+  inference.DataType output_dtype = 3;
+}
+
+message ModelFeatureConfig {
+  string model_name = 1;
+  uint64 model_version = 2;
+  string version_label = 3;
+  string item_namespace = 4;
+  string user_namespace = 5;
+  MissingItemPolicy missing_item_policy = 6;
+  // If true, always pack tensors using raw_input_contents (little-endian bytes).
+  // Note: automatically enabled whenever any output tensor is DT_FP16 or DT_BF16.
+  bool use_raw_input_contents = 7;
+  repeated FeatureSpecConfig features = 8;
+  repeated TensorGroupConfig tensor_groups = 9;
+  repeated string requested_outputs = 10;
+}
+
+// ---------------------------------------------------------------------------
+// Server runtime configuration
+// ---------------------------------------------------------------------------
+
+message GrpcServerConfig {
+  string listen_address = 1;
+  int32 max_receive_message_size_mb = 2;
+  int32 max_send_message_size_mb = 3;
+}
+
+message MaterialClientConfig {
+  string target = 1;
+  int32 timeout_ms = 2;
+  int32 retry_count = 3;
+  int32 max_batch_ids = 4;
+  int32 channel_pool_size = 5;
+  bool bypass_local_cache = 6;
+}
+
+message ServiceConfig {
+  int32 max_items_per_request = 1;
+  string default_item_namespace = 2;
+  string default_user_namespace = 3;
+  int32 config_reload_interval_sec = 4;
+}
+
+message ServerConfig {
+  GrpcServerConfig grpc = 1;
+  MaterialClientConfig material = 2;
+  ServiceConfig service = 3;
+  string models_config_dir = 4;
+  repeated string model_config_files = 5;
+}

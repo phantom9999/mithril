@@ -1,0 +1,309 @@
+model_name: "ctr_deepfm"
+model_version: 20261227
+item_namespace: "item"
+user_namespace: "user"
+missing_item_policy: MISSING_ITEM_FILL_DEFAULT
+use_raw_input_contents: false
+requested_outputs: "ctr_score"
+
+# ---------------------------------------------------------------------------
+# 1. Single-value features
+# ---------------------------------------------------------------------------
+
+features {
+  name: "user_age_bucket"
+  category: CATEGORY_SINGLE_VALUE
+  inputs { source: ENTITY_USER field: "age" }
+  output_dtype: DT_INT64
+  squeeze_unit_dim: true
+  bucketize {
+    boundaries: [18, 25, 35, 45, 60]
+    default_value: 0
+    missing_to_zero_bucket: true
+    one_hot: false
+  }
+}
+
+features {
+  name: "item_price_zscore"
+  category: CATEGORY_SINGLE_VALUE
+  inputs { source: ENTITY_ITEM field: "price" }
+  output_dtype: DT_FLOAT
+  numeric_transform {
+    transform: TRANSFORM_ZSCORE
+    mean: 100.0
+    std: 50.0
+    default_value: 0.0
+    has_clip_min: true
+    clip_min: -5.0
+    has_clip_max: true
+    clip_max: 5.0
+  }
+}
+
+features {
+  name: "item_ctr_log1p"
+  category: CATEGORY_SINGLE_VALUE
+  inputs { source: ENTITY_ITEM field: "ctr_30d" }
+  output_dtype: DT_FLOAT
+  numeric_transform {
+    transform: TRANSFORM_LOG1P
+    default_value: 0.0
+    log_scale: 1.0
+  }
+}
+
+features {
+  name: "user_city_hash"
+  category: CATEGORY_SINGLE_VALUE
+  inputs { source: ENTITY_USER field: "city" }
+  output_dtype: DT_INT64
+  hash_bucket {
+    num_buckets: 1000
+    seed: 42
+    id_offset: 1
+    missing_id: 0
+    prefix: "u_city"
+  }
+}
+
+features {
+  name: "item_brand_vocab"
+  category: CATEGORY_SINGLE_VALUE
+  inputs { source: ENTITY_ITEM field: "brand" }
+  output_dtype: DT_INT64
+  vocab_lookup {
+    vocab { key: "apple" value: 2 }
+    vocab { key: "huawei" value: 3 }
+    vocab { key: "xiaomi" value: 4 }
+    missing_id: 0
+    oov_id: 1
+  }
+}
+
+# ---------------------------------------------------------------------------
+# 2. Multi-value & dense vector features
+# ---------------------------------------------------------------------------
+
+features {
+  name: "item_tags_hash"
+  category: CATEGORY_MULTI_VALUE
+  inputs { source: ENTITY_ITEM field: "tags" }
+  output_dtype: DT_INT64
+  multi_hash_bucket {
+    num_buckets: 10000
+    max_length: 8
+    seed: 42
+    id_offset: 1
+    pad_id: 0
+    delimiter: ","
+    deduplicate: true
+    truncate_tail: false
+    prefix: "i_tag"
+  }
+}
+
+features {
+  name: "user_recent_clicks_vocab"
+  category: CATEGORY_MULTI_VALUE
+  inputs { source: ENTITY_USER field: "recent_clicks" }
+  output_dtype: DT_INT64
+  multi_vocab_lookup {
+    vocab { key: "item_a" value: 2 }
+    vocab { key: "item_b" value: 3 }
+    vocab { key: "item_c" value: 4 }
+    max_length: 5
+    pad_id: 0
+    oov_id: 1
+    hash_oov: true
+    oov_buckets: 100
+    oov_bucket_offset: 100
+    hash_seed: 7
+    deduplicate: true
+    truncate_tail: true
+  }
+}
+
+features {
+  name: "item_category_multihot"
+  category: CATEGORY_MULTI_VALUE
+  inputs { source: ENTITY_ITEM field: "categories" }
+  output_dtype: DT_FLOAT
+  multi_hot {
+    vocab_tokens: ["phone", "laptop", "audio", "accessory"]
+    delimiter: ","
+    count_mode: false
+    l2_normalize: false
+    include_oov_slot: true
+  }
+}
+
+features {
+  name: "item_hist_scores_pool"
+  category: CATEGORY_MULTI_VALUE
+  inputs { source: ENTITY_ITEM field: "hist_scores" }
+  output_dtype: DT_FLOAT
+  sequence_pool {
+    pool_types: [POOL_MEAN, POOL_MAX, POOL_COUNT]
+    default_value: 0.0
+  }
+}
+
+features {
+  name: "item_emb_dense"
+  category: CATEGORY_DENSE_VECTOR
+  inputs { source: ENTITY_ITEM field: "item_emb" }
+  output_dtype: DT_FLOAT
+  dense_vector {
+    dim: 4
+    default_value: 0.0
+    l2_normalize: true
+  }
+}
+
+# ---------------------------------------------------------------------------
+# 3. Intermediate derived feature (DAG) & cross features
+# ---------------------------------------------------------------------------
+
+features {
+  name: "item_price_bucket"
+  category: CATEGORY_SINGLE_VALUE
+  inputs { source: ENTITY_ITEM field: "price" }
+  output_dtype: DT_INT64
+  intermediate_only: true
+  bucketize {
+    boundaries: [50, 100, 200, 500]
+    missing_to_zero_bucket: true
+  }
+}
+
+features {
+  name: "user_city_x_item_brand"
+  category: CATEGORY_CROSS
+  inputs { source: ENTITY_USER field: "city" }
+  inputs { source: ENTITY_ITEM field: "brand" }
+  output_dtype: DT_INT64
+  cross_hash {
+    num_buckets: 50000
+    seed: 101
+    id_offset: 1
+    missing_id: 0
+    separator: "#"
+    max_length: 1
+    skip_if_any_missing: true
+    include_field_names: true
+  }
+}
+
+features {
+  name: "user_city_x_item_tags"
+  category: CATEGORY_CROSS
+  inputs { source: ENTITY_USER field: "city" }
+  inputs { source: ENTITY_ITEM field: "tags" }
+  output_dtype: DT_INT64
+  cross_hash {
+    num_buckets: 100000
+    seed: 102
+    id_offset: 1
+    pad_id: 0
+    separator: "#"
+    max_length: 8
+    max_combinations: 8
+    delimiter: ","
+    deduplicate: true
+    skip_if_any_missing: true
+  }
+}
+
+features {
+  name: "user_interests_x_item_tags"
+  category: CATEGORY_CROSS
+  inputs { source: ENTITY_USER field: "interests" }
+  inputs { source: ENTITY_ITEM field: "tags" }
+  output_dtype: DT_INT64
+  cross_hash {
+    num_buckets: 100000
+    seed: 103
+    id_offset: 1
+    pad_id: 0
+    separator: "#"
+    max_length: 6
+    max_combinations: 6
+    delimiter: ","
+    deduplicate: true
+    skip_if_any_missing: true
+  }
+}
+
+features {
+  name: "user_city_x_price_bucket"
+  category: CATEGORY_CROSS
+  inputs { source: ENTITY_USER field: "city" }
+  inputs { source: ENTITY_DERIVED field: "item_price_bucket" }
+  output_dtype: DT_INT64
+  cross_hash {
+    num_buckets: 10000
+    seed: 104
+    id_offset: 1
+    missing_id: 0
+    separator: "#"
+    max_length: 1
+    skip_if_any_missing: true
+  }
+}
+
+features {
+  name: "price_ratio_to_user_avg"
+  category: CATEGORY_CROSS
+  inputs { source: ENTITY_ITEM field: "price" }
+  inputs { source: ENTITY_USER field: "avg_spend" }
+  output_dtype: DT_FLOAT
+  cross_numeric {
+    op: CROSS_OP_RATIO_DIFF
+    epsilon: 0.0001
+    default_value: 0.0
+  }
+}
+
+features {
+  name: "user_item_emb_cosine"
+  category: CATEGORY_CROSS
+  inputs { source: ENTITY_USER field: "user_emb" }
+  inputs { source: ENTITY_ITEM field: "item_emb" }
+  output_dtype: DT_FLOAT
+  cross_numeric {
+    op: CROSS_OP_COSINE_SIMILARITY
+    epsilon: 0.000001
+    default_value: 0.0
+  }
+}
+
+features {
+  name: "user_item_tag_jaccard"
+  category: CATEGORY_CROSS
+  inputs { source: ENTITY_USER field: "interests" }
+  inputs { source: ENTITY_ITEM field: "tags" }
+  output_dtype: DT_FLOAT
+  cross_set_intersect {
+    mode: SET_JACCARD
+    delimiter: ","
+    default_value: 0.0
+  }
+}
+
+# ---------------------------------------------------------------------------
+# 4. Tensor group concatenation -> dense_features [B, 8]
+# ---------------------------------------------------------------------------
+
+tensor_groups {
+  name: "dense_features"
+  feature_names: [
+    "item_price_zscore",
+    "item_ctr_log1p",
+    "item_hist_scores_pool",
+    "price_ratio_to_user_avg",
+    "user_item_emb_cosine",
+    "user_item_tag_jaccard"
+  ]
+  output_dtype: DT_FLOAT
+}
