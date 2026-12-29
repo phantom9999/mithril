@@ -1,0 +1,92 @@
+syntax = "proto3";
+
+package target.service;
+
+// 单个特征维度的取值列表（支持单值与多值特征）
+message FeatureValues {
+  repeated uint64 values = 1;
+}
+
+// 定向过滤请求
+message TargetRequest {
+  string request_id = 1;
+  // 候选广告（创意）ID 列表
+  repeated uint64 candidate_ids = 2;
+  // 用户特征：维度名 -> 取值列表
+  map<string, FeatureValues> user_features = 3;
+  // 请求上下文特征：维度名 -> 取值列表
+  map<string, FeatureValues> request_features = 4;
+  // 为 true 时在响应中返回每个被过滤创意的原因
+  bool debug = 5;
+  // ---- 请求期业务过滤 DAG 参数（均可选，0/空 表示不启用） ----
+  repeated uint32 blocked_industries = 6;
+  repeated uint64 blocked_accounts = 7;
+  repeated uint32 allowed_creative_types = 8;
+  uint32 required_width = 9;
+  uint32 required_height = 10;
+  int64 min_bid = 11;
+  uint32 max_per_account = 12;
+  uint32 max_per_campaign = 13;
+  uint32 top_k = 14;
+}
+
+// 单个被过滤创意的详情
+message FilterDetail {
+  uint64 creative_id = 1;
+  string reason = 2;
+}
+
+// 定向过滤响应
+message TargetResponse {
+  string request_id = 1;
+  // 通过定向过滤的创意 ID（保持请求候选集顺序并去重）
+  repeated uint64 passed_ids = 2;
+  // 仅当 debug=true 时填充
+  repeated FilterDetail filtered = 3;
+  uint64 index_version = 4;
+  int64 index_build_ts_ms = 5;
+}
+
+message IndexStatsRequest {}
+
+// 单个维度的倒排索引统计
+message DimStat {
+  string name = 1;
+  uint64 restricted_count = 2;
+  uint64 include_value_count = 3;
+  uint64 exclude_value_count = 4;
+  string source = 5;
+  string missing = 6;
+}
+
+// 索引与服务运行统计响应
+message IndexStatsResponse {
+  uint64 index_version = 1;
+  int64 build_ts_ms = 2;
+  uint64 build_cost_ms = 3;
+  uint64 forward_version = 4;
+  uint64 account_count = 5;
+  uint64 campaign_count = 6;
+  uint64 unit_count = 7;
+  uint64 creative_count = 8;
+  uint64 valid_creative_count = 9;
+  repeated DimStat dims = 10;
+  uint64 kafka_applied = 11;
+  uint64 kafka_stale = 12;
+  uint64 kafka_errors = 13;
+  uint64 rebuild_count = 14;
+  uint64 request_count = 15;
+  uint64 target_count = 16;
+  uint32 num_shards = 17;
+  uint64 patch_count = 18;
+  uint64 full_reload_count = 19;
+  bool ready = 20;
+}
+
+// 广告定向过滤 gRPC 服务
+service TargetService {
+  // 根据用户与请求特征对候选创意集合进行定向过滤
+  rpc Filter(TargetRequest) returns (TargetResponse);
+  // 查询当前倒排索引、正排与 Kafka 消费统计信息
+  rpc GetIndexStats(IndexStatsRequest) returns (IndexStatsResponse);
+}

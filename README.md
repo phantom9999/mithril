@@ -23,6 +23,9 @@ C++ 在线服务、基础组件与工具代码集合。
 - [material_server](material_server)
   - 基于 gRPC + Protobuf + Redis 的通用正排（物料）查询服务
   - 支持多类型特征过滤、可选本地内存 LRU 与 RocksDB 多级缓存及统计接口
+- [target_server](target_server)
+  - 基于 Rust + gRPC (`tonic`) + `RoaringBitmap` + `petgraph` + `rayon` 的广告定向与业务过滤服务
+  - 单元粒度分片倒排 + 三层更新（`AtomicU8` 就地失效 / 双 buffer 原地 patch / 2h 滚动全量热切换）+ 启动 Kafka 追平 + 纯 CPU 业务过滤 DAG
 
 ### 工具与学习代码
 - [pb_base_conf](pb_base_conf)

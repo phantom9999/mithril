@@ -1,0 +1,166 @@
+[server]
+listen = "0.0.0.0:50061"
+
+[snapshot]
+path = "data/snapshot.pb"
+# 周期检测并滚动加载新全量快照的间隔（毫秒；默认 2 小时，0 表示禁用热重载）
+full_reload_interval_ms = 7200000
+# 轮询快照文件 mtime 的检查间隔（毫秒）
+check_interval_ms = 10000
+
+[index]
+# 逻辑分片数（按 unit_id % num_shards 分片，2h 全量时逐片滚动切换控峰值内存）
+num_shards = 4
+# 增量 patch / 结构重建的检查周期（毫秒）
+rebuild_interval_ms = 200
+# 双 buffer 回收旧备槽时的最长等待时间（毫秒）
+reclaim_wait_ms = 500
+# 独立 rayon 纯 CPU 计算线程池大小（0 表示按 CPU 核数自动设置）
+compute_threads = 0
+# 全量热切换时保留实时增量的环形缓冲区容量
+delta_ring_capacity = 65536
+# 每个分片的增量变更日志容量
+mutation_log_capacity = 4096
+
+[kafka]
+# 本地默认无 Kafka Broker，生产环境设为 true
+enabled = false
+brokers = "127.0.0.1:9092"
+topic = "ad_update"
+group_id_prefix = "target_server"
+auto_offset_reset = "earliest"
+# 无精确位点时基于 snapshot_ts_ms 向前多回放的时间窗口（毫秒）
+replay_margin_ms = 60000
+# 冷启动追平水位线的最大等待时间（毫秒）
+catchup_timeout_ms = 60000
+# 冷启动认为已追平所允许的最大 lag
+catchup_max_lag = 0
+
+# 自定义 librdkafka 参数（可选）
+# [kafka.properties]
+# "session.timeout.ms" = "10000"
+
+# 请求期纯内存业务过滤 DAG（启动期由 petgraph 判环+拓扑编译，执行期在 rayon 线程池运行）
+[dag]
+# 候选数达到该阈值且图存在并行分支时启用 rayon::scope 图级并行
+parallel_threshold = 128
+# 纯谓词节点内部 par_chunks 数据并行切片大小
+chunk_size = 256
+
+[[dag.nodes]]
+name = "media_block"
+op = "media_block"
+deps = []
+enabled = true
+
+[[dag.nodes]]
+name = "creative_spec"
+op = "creative_spec"
+deps = []
+enabled = true
+
+[[dag.nodes]]
+name = "bid_floor"
+op = "bid_floor"
+deps = []
+enabled = true
+
+[[dag.nodes]]
+name = "dedup_cap"
+op = "dedup_cap"
+deps = ["media_block", "creative_spec", "bid_floor"]
+enabled = true
+
+[[dag.nodes]]
+name = "bid_rank_truncate"
+op = "bid_rank_truncate"
+deps = ["dedup_cap"]
+enabled = true
+
+# 定向维度配置说明：
+# - 所有维度名必须对应 proto 中 Target 表的字段名（服务启动时会校验）
+# - source: "user" | "request" | "auto"（auto 优先取 user_features，缺失再取 request_features）
+# - missing: "strict" | "pass"
+#     strict（默认）: 特征缺失时仅无 include 限制的广告通过，且不执行 exclude
+#     pass: 特征缺失时直接跳过该维度检查
+# - 未在配置中列出的 Target 维度默认采用 source="auto", missing="strict"
+#
+# 示例取值编码约定（与 gen_data 一致）：
+#   age:          1..=6      （年龄分段，密集数组 + 预并入 no_include）
+#   gender:       1..=2      （1=男, 2=女，密集数组 + 预并入 no_include）
+#   region:       1..=50     （地域编码，密集 include + 稀疏 exclude）
+#   interest:     100..=199  （兴趣标签，稀疏 FxHashMap）
+#   crowd:        1000..=1049（人群包 ID，稀疏 FxHashMap）
+#   os:           1..=3      （1=iOS, 2=Android, 3=Other）
+#   network:      1..=4      （1=WiFi, 2=5G, 3=4G, 4=Other）
+#   carrier:      1..=3      （1=移动, 2=联通, 3=电信）
+#   device_brand: 1..=20     （设备品牌）
+#   app_category: 1..=30     （媒体 App 分类）
+#   slot:         1..=20     （广告位 ID）
+#   hour:         0..=23     （小时）
+#   weekday:      1..=7      （星期几）
+
+[[dims]]
+name = "age"
+source = "user"
+missing = "strict"
+
+[[dims]]
+name = "gender"
+source = "user"
+missing = "strict"
+
+[[dims]]
+name = "region"
+source = "user"
+missing = "strict"
+
+[[dims]]
+name = "interest"
+source = "user"
+missing = "pass"
+
+[[dims]]
+name = "crowd"
+source = "user"
+missing = "strict"
+
+[[dims]]
+name = "os"
+source = "request"
+missing = "strict"
+
+[[dims]]
+name = "network"
+source = "request"
+missing = "strict"
+
+[[dims]]
+name = "carrier"
+source = "request"
+missing = "strict"
+
+[[dims]]
+name = "device_brand"
+source = "request"
+missing = "strict"
+
+[[dims]]
+name = "app_category"
+source = "request"
+missing = "strict"
+
+[[dims]]
+name = "slot"
+source = "request"
+missing = "strict"
+
+[[dims]]
+name = "hour"
+source = "request"
+missing = "strict"
+
+[[dims]]
+name = "weekday"
+source = "request"
+missing = "strict"

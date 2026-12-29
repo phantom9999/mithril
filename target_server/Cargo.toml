@@ -1,0 +1,54 @@
+[package]
+name = "target_server"
+version = "0.1.0"
+edition = "2021"
+description = "基于 Rust + gRPC(tonic) + RoaringBitmap 的广告定向过滤服务"
+
+[lib]
+name = "target_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "server"
+path = "src/bin/server.rs"
+
+[[bin]]
+name = "client"
+path = "src/bin/client.rs"
+
+[[bin]]
+name = "gen_data"
+path = "src/bin/gen_data.rs"
+
+[features]
+default = ["kafka"]
+kafka = ["dep:rdkafka"]
+
+[dependencies]
+tonic = "0.12"
+prost = "0.13"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+roaring = "0.10"
+arc-swap = "1"
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rand = "0.8"
+petgraph = "0.7"
+rayon = "1.10"
+rustc-hash = "2"
+smallvec = "1"
+rdkafka = { version = "0.36", optional = true }
+
+[build-dependencies]
+tonic-build = "0.12"
+protoc-bin-vendored = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

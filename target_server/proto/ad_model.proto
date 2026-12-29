@@ -1,0 +1,158 @@
+syntax = "proto3";
+
+package target.model;
+
+// 四层广告实体的通用投放状态
+enum Status {
+  STATUS_UNKNOWN = 0;
+  STATUS_ENABLED = 1;
+  STATUS_PAUSED = 2;
+  STATUS_DELETED = 3;
+}
+
+// 创意审核状态
+enum AuditStatus {
+  AUDIT_UNKNOWN = 0;
+  AUDIT_PENDING = 1;
+  AUDIT_APPROVED = 2;
+  AUDIT_REJECTED = 3;
+}
+
+// 第 1 层：客户（账户）——仅用于逻辑过滤（状态、余额等）
+message Account {
+  uint64 account_id = 1;
+  Status status = 2;
+  string name = 3;
+  string company = 4;
+  uint32 industry_id = 5;
+  // 账户余额（单位：分）；<= 0 时不可投放
+  int64 balance = 6;
+  int64 version = 7;
+}
+
+// 第 2 层：计划（Campaign），1 个客户对应多个计划——仅用于逻辑过滤（状态、排期、预算等）
+message Campaign {
+  uint64 campaign_id = 1;
+  uint64 account_id = 2;
+  Status status = 3;
+  string name = 4;
+  uint32 promotion_type = 5;
+  // 投放时间窗口（Unix 毫秒时间戳；0 表示不限制）
+  int64 begin_time = 6;
+  int64 end_time = 7;
+  // 日预算与当日已消耗（单位：分）；daily_budget > 0 且 today_cost >= daily_budget 视为预算耗尽
+  int64 daily_budget = 8;
+  int64 today_cost = 9;
+  int64 version = 10;
+}
+
+// 第 3 层：单元（Unit），1 个计划对应多个单元；每个单元通过 target_id 关联一份定向表
+message Unit {
+  uint64 unit_id = 1;
+  uint64 campaign_id = 2;
+  Status status = 3;
+  string name = 4;
+  // 关联定向表 ID；0 表示不限定向
+  uint64 target_id = 5;
+  uint32 bid_type = 6;
+  int64 bid = 7;
+  // 日预算与当日已消耗（单位：分）；daily_budget > 0 且 today_cost >= daily_budget 视为预算耗尽
+  int64 daily_budget = 8;
+  int64 today_cost = 9;
+  int64 version = 10;
+}
+
+// 第 4 层：创意（Creative），1 个单元对应多个创意——仅用于逻辑过滤（状态、审核状态等）
+message Creative {
+  uint64 creative_id = 1;
+  uint64 unit_id = 2;
+  Status status = 3;
+  AuditStatus audit_status = 4;
+  string title = 5;
+  uint32 creative_type = 6;
+  uint32 width = 7;
+  uint32 height = 8;
+  string material_url = 9;
+  string landing_url = 10;
+  int64 version = 11;
+}
+
+// 专用定向表：每个字段为空表示不限制；exclude_* 为对应维度的排除列表
+message Target {
+  uint64 target_id = 1;
+  repeated uint64 age = 2;
+  repeated uint64 gender = 3;
+  repeated uint64 region = 4;
+  repeated uint64 exclude_region = 5;
+  repeated uint64 interest = 6;
+  repeated uint64 exclude_interest = 7;
+  // 人群包 ID 列表
+  repeated uint64 crowd = 8;
+  repeated uint64 exclude_crowd = 9;
+  repeated uint64 os = 10;
+  repeated uint64 network = 11;
+  repeated uint64 carrier = 12;
+  repeated uint64 device_brand = 13;
+  repeated uint64 app_category = 14;
+  repeated uint64 slot = 15;
+  repeated uint64 hour = 16;
+  repeated uint64 weekday = 17;
+  int64 version = 30;
+}
+
+// Kafka 分区消费位点（下一条待消费的 offset）
+message PartitionOffset {
+  int32 partition = 1;
+  int64 offset = 2;
+}
+
+// 全量快照元信息，用于 Kafka 衔接回放
+message SnapshotMeta {
+  int64 snapshot_ts_ms = 1;
+  string kafka_topic = 2;
+  repeated PartitionOffset offsets = 3;
+}
+
+// 全量快照文件中的单条记录（length-delimited 连续存储）
+message SnapshotEntry {
+  oneof entry {
+    SnapshotMeta meta = 1;
+    Account account = 2;
+    Campaign campaign = 3;
+    Unit unit = 4;
+    Creative creative = 5;
+    Target target = 6;
+  }
+}
+
+// 增量更新操作类型
+enum OpType {
+  OP_UNKNOWN = 0;
+  OP_UPSERT = 1;
+  OP_DELETE = 2;
+}
+
+// 增量更新目标表
+enum TableType {
+  TABLE_UNKNOWN = 0;
+  TABLE_ACCOUNT = 1;
+  TABLE_CAMPAIGN = 2;
+  TABLE_UNIT = 3;
+  TABLE_CREATIVE = 4;
+  TABLE_TARGET = 5;
+}
+
+// Kafka 增量更新消息
+message UpdateMessage {
+  OpType op = 1;
+  TableType table = 2;
+  uint64 id = 3;
+  int64 version = 4;
+  oneof record {
+    Account account = 10;
+    Campaign campaign = 11;
+    Unit unit = 12;
+    Creative creative = 13;
+    Target target = 14;
+  }
+}
